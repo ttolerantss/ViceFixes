@@ -591,7 +591,7 @@ VF_FIX(NpcClothing) = {
     "NPC clothing in shops",
     "Probe: logs how clothing shops build their stock, the first step to selling NPC and other-lead clothing.",
     "0.1.0",
-    false,
+    true,
     "; A key that starts and stops a capture by hand, for shops the game doesn't report (e.g. F7). Empty: none.\r\n"
     "CaptureKey=\r\n"
     "; How many hashes a list in the log may show (with DebugLog=1).\r\n"

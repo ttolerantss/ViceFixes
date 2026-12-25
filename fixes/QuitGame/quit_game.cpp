@@ -18,24 +18,10 @@
 
 namespace qg {
 
-bool gameUi(GameUi& out) {
-    memset(&out, 0, sizeof(out));
-    HMODULE core = GetModuleHandleW(L"vise_core.dll");
-    if (!core) return false;
-    using GetFn = int(VISE_CALL*)(void*, uint32_t);
-    const FARPROC p = GetProcAddress(core, "vise_core_get_gameui_api");
-    if (!p) return false;
-    GetFn get = nullptr;
-    static_assert(sizeof(get) == sizeof(p), "function pointer size");
-    memcpy(&get, &p, sizeof(get));
-    int ok = 0;
-    __try {
-        ok = get(&out, uint32_t(sizeof(out)));
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        ok = 0;
-    }
-    return ok && out.version >= 1 && out.ctx && out.available;
-}
+using vf::GameUi;
+using vf::gameUi;
+using vf::kNoticeTip;
+#define QG_UI_HAS VF_UI_HAS
 
 namespace {
 
@@ -51,7 +37,11 @@ constexpr uint64_t kArmMs = 5000;                    // the fallback: a second p
 constexpr uint64_t kRetryMs = 5000;                  // registering the row again after a refusal
 
 // ---- state ---------------------------------------------------------------------------------------------------------
-std::atomic<bool> g_picked{false};  // set by the pause menu callback (any thread), taken by tick
+// Scripts don't run while the pause menu is open, so the pick is handled in the pause menu callback itself and the
+// alert is watched by a thread of ours. g_lock guards the state below between the callback, that thread and tick.
+SRWLOCK g_lock = SRWLOCK_INIT;
+HANDLE g_watch = nullptr;
+std::atomic<bool> g_stopWatch{false};
 std::atomic<bool> g_quitting{false};
 vise_handle_t g_entry{};
 uint64_t g_nextTry = 0;
@@ -70,12 +60,7 @@ bool validLabel(const char* s) {
     return true;
 }
 
-int32_t VISE_CALL onSelect(void*, vise_handle_t) {
-    // Not necessarily the script thread: only note the pick. 1 = handled, so the game's copied Settings action never
-    // runs for this row.
-    if (!g_quitting.load()) g_picked.store(true);
-    return 1;
-}
+int32_t VISE_CALL onSelect(void*, vise_handle_t);  // below: it acts on the pick at once
 
 // ---- the pause menu row --------------------------------------------------------------------------------------------
 void tryRegister() {
@@ -275,7 +260,6 @@ bool start() {
     if (secs < 0) secs = 0;
     if (secs > 600) secs = 600;
     g_forceAfterMs = secs * 1000;
-    g_picked.store(false);
     g_page = 0;
     g_armedAt = 0;
     g_ignoreUntil = 0;
@@ -287,54 +271,91 @@ bool start() {
     return true;
 }
 
+// Called with g_lock held. Reads the alert's answer; true once it is closed.
+void pollPage() {
+    const uint64_t now = GetTickCount64();
+    GameUi ui;
+    int32_t slot = 0;
+    vise_status_t st = VISE_ERR_UNAVAILABLE;
+    if (gameUi(ui) && QG_UI_HAS(ui, page_poll)) st = ui.page_poll(ui.ctx, g_page, &slot);
+    if (st == VISE_OK && slot == 1) {
+        closePage();
+        quitNow("confirmed on the alert");
+    } else if (st == VISE_OK && slot >= 2) {
+        LOG("the alert was answered no (button %d)", slot);
+        closePage();
+        g_ignoreUntil = now + 500;
+    } else if (st == VISE_ERR_NOT_FOUND || st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED) {
+        LOG("lost track of the alert (%s); closing it", vise_status_name(st));
+        closePage();
+    }
+}
+
+DWORD WINAPI watchPage(void*) {
+    while (!g_stopWatch.load()) {
+        AcquireSRWLockExclusive(&g_lock);
+        if (g_page && !g_quitting.load()) pollPage();
+        const bool open = g_page != 0 && !g_quitting.load();
+        ReleaseSRWLockExclusive(&g_lock);
+        if (!open) break;
+        Sleep(30);
+    }
+    return 0;
+}
+
+// Called with g_lock held.
+void startWatch() {
+    if (g_watch && WaitForSingleObject(g_watch, 0) == WAIT_TIMEOUT) return;  // still running
+    if (g_watch) CloseHandle(g_watch);
+    g_stopWatch.store(false);
+    g_watch = CreateThread(nullptr, 0, &watchPage, nullptr, 0, nullptr);
+    if (!g_watch) LOG("couldn't start the alert watcher (error %lu); the answer is read once the game runs again", GetLastError());
+}
+
+int32_t VISE_CALL onSelect(void*, vise_handle_t) {
+    // The game's pause menu dispatch, while scripts are paused: act now. 1 = handled, so the game's copied Settings
+    // action never runs for this row.
+    AcquireSRWLockExclusive(&g_lock);
+    const uint64_t now = GetTickCount64();
+    if (!g_quitting.load() && !g_page && now >= g_ignoreUntil) {
+        LOG("the row was picked");
+        if (!g_confirm) {
+            quitNow("picked, Confirm=0");
+        } else if (askOnAlert()) {
+            startWatch();
+        } else {
+            fallbackPick(now);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_lock);
+    return 1;
+}
+
 void tick(double) {
     if (g_quitting.load()) return;
     tryRegister();
-    const uint64_t now = GetTickCount64();
-
-    if (g_page) {
-        GameUi ui;
-        int32_t slot = 0;
-        vise_status_t st = VISE_ERR_UNAVAILABLE;
-        if (gameUi(ui) && QG_UI_HAS(ui, page_poll)) st = ui.page_poll(ui.ctx, g_page, &slot);
-        if (st == VISE_OK && slot == 1) {
-            closePage();
-            quitNow("confirmed on the alert");
-            return;
-        }
-        if (st == VISE_OK && slot >= 2) {
-            DEBUG("the alert was answered no (button %d)", slot);
-            closePage();
-            g_ignoreUntil = now + 500;
-        } else if (st == VISE_ERR_NOT_FOUND || st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED) {
-            LOG("lost track of the alert (%s); closing it", vise_status_name(st));
-            closePage();
-        }
-        g_picked.store(false);  // picks while the question is up are the same press
-        return;
-    }
-
-    if (!g_picked.exchange(false)) return;
-    if (now < g_ignoreUntil) return;
-    DEBUG("the row was picked");
-    if (!g_confirm) {
-        quitNow("picked, Confirm=0");
-        return;
-    }
-    if (askOnAlert()) return;  // tried on every pick; a refusal is logged once
-    fallbackPick(now);
+    AcquireSRWLockExclusive(&g_lock);
+    if (g_page) pollPage();  // also here, in case the watcher couldn't start
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 void stop() {
+    g_stopWatch.store(true);
+    if (g_watch) {
+        WaitForSingleObject(g_watch, 2000);
+        CloseHandle(g_watch);
+        g_watch = nullptr;
+    }
+    removeRow();  // no more picks after this
+    AcquireSRWLockExclusive(&g_lock);
     if (g_notice) {
         GameUi ui;
         if (gameUi(ui) && QG_UI_HAS(ui, notice_cancel)) ui.notice_cancel(ui.ctx, g_notice);
         g_notice = 0;
     }
     closePage();
-    removeRow();
-    g_picked.store(false);
     g_armedAt = 0;
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 }  // namespace
@@ -344,7 +365,7 @@ VF_FIX(QuitGame) = {
     QG_ID,
     "Quit Game",
     "Adds a Quit Game row to the pause menu that asks first, then closes the game cleanly.",
-    "0.1.0",
+    "0.1.1",
     true,
     "; Ask on the game's alert screen before quitting (1), or quit as soon as the row is picked (0).\r\n"
     "Confirm=1\r\n"

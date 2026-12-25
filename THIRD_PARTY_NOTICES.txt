@@ -6,7 +6,7 @@ external/vise/include/vise.h, external/vise/include/vise_menu_ext.h
   (sdk/include/vise.h and the declarations in sdk/examples/custom_menu_plugin.cpp, commit 31b8a8a).
   MIT licensed, see external/vise/LICENSE.
 
-fixes/QuitGame/vise_gameui.h
+core/vise_gameui.h
   Mirrors the native Game UI table that VISE's vise_core.dll exports (vise_core_get_gameui_api), from
   https://github.com/letilav0/VISE. MIT licensed, see external/vise/LICENSE.
 

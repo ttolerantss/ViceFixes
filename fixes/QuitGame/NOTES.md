@@ -12,15 +12,17 @@ the game the same way the window's close button does.
    in texture set `0xF12C8D5E71C5119B`). If a host refuses the icon tail (`INVALID_ARG` / `NOT_SUPPORTED`), it registers
    again with the default icon. If registration fails (no `pause_menu` capability yet, label already taken), `tick`
    retries every 5 s and logs each new reason once.
-2. **The pick.** `on_select` can run on a UI thread, so it only sets an atomic flag and returns 1. Returning 1 tells VISE
-   the pick was handled, so the copied Settings action never runs for our row. `on_command` isn't used, and neither are
-   `set_pause_page_active` or `return_to_pause_entry`: those are for a custom page that VISE routes commands to. Our
-   question is the game's own modal alert, the menu never leaves our row, and there is no page to return from.
-3. **The question.** On the next script tick (alert calls must come from the script thread), the fix takes a copy of
-   VISE's native Game UI table from `vise_core.dll` (`vise_core_get_gameui_api`) and calls `page_show`. That is the
-   title's own alert screen (`WarningScreenMgr`): heading "Quit Game", body text, buttons Yes (A) and No (B), priority
-   0, no background art. Each tick calls `page_poll`: 1 (A) quits, 2 (B) closes the alert and leaves the pause menu as it
-   was. Picks made while the alert is up, or within 0.5 s after it closes, are ignored (the same press).
+2. **The pick.** Scripts (and so VISE's script tick) don't run while the pause menu is open: the first test (0.1.0)
+   showed the row, but a pick did nothing, because 0.1.0 only set a flag for the next tick. Since 0.1.1 the pick is
+   handled in `on_select` itself, the game's pause menu dispatch, the way VISE menu's own Quit Game row does it. It
+   returns 1, so the copied Settings action never runs for our row. `on_command`, `set_pause_page_active` and
+   `return_to_pause_entry` aren't used: our question is the game's own modal alert, with no page to return from.
+3. **The question.** `on_select` takes a copy of VISE's native Game UI table from `vise_core.dll`
+   (`vise_core_get_gameui_api`, now in core/vise_gameui.h) and calls `page_show`. That is the title's own alert screen
+   (`WarningScreenMgr`): heading "Quit Game", body text, buttons Yes (A) and No (B), priority 0, no background art. A
+   thread of ours polls `page_poll` every 30 ms while the alert is up (the script tick also polls, once the game runs):
+   1 (A) quits, 2 (B) closes the alert and leaves the pause menu as it was. A lock guards the state between the
+   callback, that thread and the tick. Picks made while the alert is up, or within 0.5 s after it closes, are ignored.
 4. **The fallback** (no alert screen: VISE without the Game UI table, page symbols that didn't verify, or a refusal).
    Picking the row arms it, and a second pick within 5 s quits. A reminder is sent as a VISE "tip" notice. The game may
    not draw HUD notices over the pause menu, so the log line is the one thing guaranteed. It is clear (nothing happens
@@ -60,8 +62,9 @@ The fix calls no game function or native itself. Everything goes through VISE:
 - **Verified (offline):** compiles clean (/W4 /WX). The VISE APIs exist as described in the cloned VISE source
   (31b8a8a). The alert-screen code VISE calls has the expected bytes in the 1.0.2.1 exe. VODKA (both the skuza and
   larpcity trees) turns a `WM_CLOSE` on the title window into its suspend, save-drain and terminate path.
-- **Assumed:** VISE's script tick keeps running while the pause menu is open, so the alert appears right after the pick.
-  VISE's own docs say `return_to_pause_entry` can be called "from a script tick" while paused, which suggests it does.
+- **Learned in game (0.1.0):** the script tick does not run while the pause menu is open; the row showed and a pick did
+  nothing. 0.1.1 acts in the callback instead.
+- **Assumed:** `page_show`, `page_poll` and `page_close` are safe to call from the pause dispatch and from our thread.
   The alert draws above the pause menu (it is the title's modal screen, and VISE's Luau bridge notes native pause rows
   open alert pages). The alert's A/B don't also act on the pause menu. If B also backs out of the pause menu, the
   result is only that the menu closes.

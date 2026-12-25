@@ -21,7 +21,7 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 | **Prone** | Hold crouch to go prone, using the game's own prone stance. Crawl, and get up with crouch or jump. | yes |
 | **NoForcedWalk** | Lets you run and sprint indoors and in shops, and lifts script speed limits outside missions. | yes |
 | **FirstPerson** | Adds the game's first-person camera to the camera-view cycle, on foot and in vehicles. | yes |
-| **NpcClothing** | Work in progress: will let you buy NPC-only and other-lead clothing in the game's own stores. This version only watches a shop visit and logs how the stock is built; optional experiments are off. | no |
+| **NpcClothing** | Work in progress: will let you buy NPC-only and other-lead clothing in the game's own stores. This version only watches a shop visit and logs how the stock is built; optional experiments are off. | yes |
 
 `fixes/HideStore` is a read-only probe of the pause menu. It isn't built into ViceFixes yet: there is no safe way to hide
 the Store row so far (see its NOTES.md).
@@ -49,7 +49,9 @@ To uninstall, delete the `.asi`, `.ini` and `.log` files.
 Each fix has its own `[<Fix>]` section in the ini, with `Enabled=` and its own settings. Every setting is explained in the
 file. A new fix gets its section added when you update; your values are kept.
 
-You can also switch fixes on and off while playing, in the VISE menu under **Extensions & Custom Menus → ViceFixes**.
+You can also switch fixes on and off while playing, in the game's own **Settings** screen (pause menu → Settings), in the
+**ViceFixes** section. A change takes effect when you go back to the game. Settings with numbers or keys stay in the ini.
+The VISE menu (**Extensions & Custom Menus → ViceFixes**) has the same switches.
 
 `DebugLog=1` in the `[ViceFixes]` section writes more detail to the log. Please include that log when you report a problem.
 

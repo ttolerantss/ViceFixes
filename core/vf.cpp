@@ -9,6 +9,7 @@
 #include <cstring>
 
 #include "vf_internal.h"
+#include "vise_gameui.h"
 
 namespace vf {
 namespace {
@@ -364,6 +365,26 @@ vise_handle_t hook(const char* tag, uint64_t offset, void* detour, void** origin
 void unhook(vise_handle_t& h) {
     if (h.id && VF_HOST_HAS(g_host, unregister_hook)) g_host->unregister_hook(g_host->ctx, h);
     h = vise_handle_t{};
+}
+
+// ---- VISE game UI table ----------------------------------------------------------------------------------------------
+bool gameUi(GameUi& out) {
+    memset(&out, 0, sizeof(out));
+    HMODULE core = GetModuleHandleW(L"vise_core.dll");
+    if (!core) return false;
+    using GetFn = int(VISE_CALL*)(void*, uint32_t);
+    const FARPROC p = GetProcAddress(core, "vise_core_get_gameui_api");
+    if (!p) return false;
+    GetFn get = nullptr;
+    static_assert(sizeof(get) == sizeof(p), "function pointer size");
+    memcpy(&get, &p, sizeof(get));
+    int ok = 0;
+    __try {
+        ok = get(&out, uint32_t(sizeof(out)));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        ok = 0;
+    }
+    return ok && out.version >= 1 && out.ctx && out.available;
 }
 
 }  // namespace vf

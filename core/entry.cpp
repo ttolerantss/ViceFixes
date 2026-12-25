@@ -1,4 +1,5 @@
-// ViceFixes core: the VISE plugin entry points, the fix list, the settings file and the VISE menu page.
+// ViceFixes core: the VISE plugin entry points, the fix list, the settings file, the game's Settings section and the
+// VISE menu page.
 //
 // Built with VF_ONLY=<Id> this is that one fix as its own plugin (<Id>.asi, <Id>.ini, <Id>.log); without it, every fix
 // in fixes/fixes.inc (ViceFixes.asi, ViceFixes.ini, ViceFixes.log).
@@ -11,6 +12,7 @@
 
 #include "vf.h"
 #include "vf_internal.h"
+#include "vise_gameui.h"
 #include "vise_menu_ext.h"
 
 #define VF_STR2(x) #x
@@ -47,6 +49,7 @@ struct Slot {
     State state = State::Off;         // script thread only
     HANDLE claim = nullptr;           // our hold on this fix in this process (see claim())
     vise_menu_ext_handle_t toggle = 0;
+    uint32_t settingsRow = 0;          // its switch in the game's Settings screen, 0 none
 };
 
 Slot g_slots[kFixCount];
@@ -75,7 +78,7 @@ std::string sectionText(const vf::Fix& f) {
     s += f.title;
     s += ": ";
     s += f.summary;
-    s += "\r\n; 1 = on, 0 = off. The VISE menu (Extensions & Custom Menus) can switch it too.\r\nEnabled=";
+    s += "\r\n; 1 = on, 0 = off. Also switched in the game's own Settings screen.\r\nEnabled=";
     s += f.defaultOn ? "1" : "0";
     s += "\r\n";
     if (f.iniDefaults) s += f.iniDefaults;
@@ -154,6 +157,95 @@ void detachMenu() {
     g_page = 0;
 }
 
+// ---- the game's Settings screen -----------------------------------------------------------------------------------------
+// VISE lends the game's Settings screen one extra section with up to 8 on/off switches: one per fix. Settings with
+// numbers or keys stay in the ini.
+uint32_t g_section = 0;
+double g_settingsWait = 0, g_settingsPoll = 0, g_settingsRetry = 0;
+bool g_settingsDone = false, g_settingsLost = false;
+vise_status_t g_settingsLast = VISE_OK;
+constexpr const char* kSectionName = kFixCount == 1 ? nullptr : "ViceFixes";
+
+void attachSettings(double dt) {
+    if (g_settingsDone) return;
+    g_settingsWait += dt > 0 ? dt : 0;
+    g_settingsRetry -= dt > 0 ? dt : 0;
+    if (g_settingsRetry > 0) return;
+    g_settingsRetry = 2.0;
+    if (g_settingsWait > 180.0) {
+        g_settingsDone = true;
+        vf::log(nullptr, "the game's Settings screen section wasn't available (%s); use the ini", vise_status_name(g_settingsLast));
+        return;
+    }
+    vf::GameUi ui;
+    if (!vf::gameUi(ui) || !VF_UI_HAS(ui, settings_section_add) || !VF_UI_HAS(ui, settings_row_poll) ||
+        (!VF_UI_HAS(ui, settings_row_add_ex) && !VF_UI_HAS(ui, settings_row_add))) {
+        g_settingsLast = VISE_ERR_UNAVAILABLE;
+        return;
+    }
+    uint32_t section = 0;
+    const char* name = kSectionName ? kSectionName : kFixes[0]->title;
+    const vise_status_t st = ui.settings_section_add(ui.ctx, name, &section);
+    if (st != VISE_OK || !section) {
+        g_settingsLast = st;
+        return;
+    }
+    g_settingsDone = true;
+    g_section = section;
+    int added = 0, skipped = 0;
+    for (Slot& s : g_slots) {
+        if (s.state == State::Elsewhere) continue;
+        const int32_t on = s.wanted.load() ? 1 : 0;
+        uint32_t row = 0;
+        vise_status_t rs = VISE_ERR_NOT_SUPPORTED;
+        if (VF_UI_HAS(ui, settings_row_add_ex)) rs = ui.settings_row_add_ex(ui.ctx, section, s.fix->title, 0, on, &row);
+        else if (!on) rs = ui.settings_row_add(ui.ctx, section, s.fix->title, &row);  // starts off
+        if (rs == VISE_OK && row) {
+            s.settingsRow = row;
+            ++added;
+        } else {
+            ++skipped;
+            vf::debug(nullptr, "no Settings switch for %s: %s", s.fix->id, vise_status_name(rs));
+        }
+    }
+    vf::log(nullptr, "game Settings screen: section \"%s\" with %d switch(es)%s", name, added,
+            skipped ? " (the rest: ini only)" : "");
+}
+
+void pollSettings(double dt) {
+    if (!g_section || g_settingsLost) return;
+    g_settingsPoll += dt > 0 ? dt : 0;
+    if (g_settingsPoll < 0.2) return;
+    g_settingsPoll = 0;
+    vf::GameUi ui;
+    if (!vf::gameUi(ui) || !VF_UI_HAS(ui, settings_row_poll)) return;
+    for (Slot& s : g_slots) {
+        if (!s.settingsRow) continue;
+        int32_t value = 0, changed = 0;
+        const vise_status_t st = ui.settings_row_poll(ui.ctx, s.settingsRow, &value, &changed);
+        if (st == VISE_ERR_NOT_FOUND) {
+            g_settingsLost = true;
+            vf::log(nullptr, "another plugin replaced the game Settings section; switch fixes in the ini");
+            return;
+        }
+        if (st != VISE_OK || !changed) continue;
+        const bool on = value != 0;
+        if (on == s.wanted.load()) continue;
+        s.wanted.store(on);
+        vf::iniWrite(s.fix->id, "Enabled", on ? "1" : "0");
+        vf::log(s.fix->id, "switched %s in the game's Settings", on ? "on" : "off");
+        if (g_menu && s.toggle) g_menu->set_toggle_state(s.toggle, on ? 1 : 0);
+    }
+}
+
+void detachSettings() {
+    if (!g_section) return;
+    vf::GameUi ui;
+    if (!g_settingsLost && vf::gameUi(ui) && VF_UI_HAS(ui, settings_section_remove)) ui.settings_section_remove(ui.ctx, g_section);
+    g_section = 0;
+    for (Slot& s : g_slots) s.settingsRow = 0;
+}
+
 // ---- running the fixes ------------------------------------------------------------------------------------------------
 void stopFix(Slot& s) {
     if (s.state != State::Running) return;
@@ -164,6 +256,8 @@ void stopFix(Slot& s) {
 
 void VISE_CALL onTick(void*, double dt) {
     attachMenu(dt);
+    attachSettings(dt);
+    pollSettings(dt);
     if (!vf::hasCapability("natives")) return;
     for (Slot& s : g_slots) {
         if (s.state == State::Elsewhere || s.state == State::Failed) continue;
@@ -259,6 +353,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         s.claim = nullptr;
     }
     detachMenu();
+    detachSettings();
     vf::setHost(nullptr);
     g_host = nullptr;
 }
