@@ -1,0 +1,74 @@
+Third-party material in this repository
+=======================================
+
+external/vise/include/vise.h, external/vise/include/vise_menu_ext.h
+  The VISE (VI Script Extender) C ABI header and its menu extension ABI, from https://github.com/letilav0/VISE
+  (sdk/include/vise.h and the declarations in sdk/examples/custom_menu_plugin.cpp, commit 31b8a8a).
+  MIT licensed, see external/vise/LICENSE.
+
+fixes/QuitGame/vise_gameui.h
+  Mirrors the native Game UI table that VISE's vise_core.dll exports (vise_core_get_gameui_api), from
+  https://github.com/letilav0/VISE. MIT licensed, see external/vise/LICENSE.
+
+core/vf.cpp (findGame)
+  The game-image search follows ViceEditor's src/vise/host_vise.cpp (MIT).
+
+fixes/MoreVehicleStorage/roofbox.cpp
+  The trunk method (the enlarged trunk slot layouts and the five trunk hooks: their addresses, function bytes and slot
+  names for build 1.0.2.1) is ported, with changes, from Realistic Trunks by Tokochev23
+  (https://github.com/Tokochev23/realistic-trunks, commit d7aa453). MIT licensed; its licence is below.
+
+fixes/MoreVehicleStorage/parts.cpp
+  Resolving a vehicle and reading its fitted parts from its mod component is ported from Kerosene
+  (https://github.com/ACDevkit/Kerosene, commit c5e0897), src/vehmods.cpp (vmods::inspect / vmods::parts; its
+  addresses come from letilav0/VISE, MIT). MIT licensed; its licence is below.
+
+------------------------------------------------------------------------------
+Realistic Trunks licence
+
+MIT License
+
+Copyright (c) 2026 Tokochev23
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+Kerosene licence
+
+MIT License
+
+Copyright (c) 2026 ACDevkit and the Kerosene contributors (https://github.com/ACDevkit/Kerosene, https://kerosene.gg)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
