@@ -7,4 +7,5 @@
     X(NoFlightLimits) \
     X(Prone) \
     X(NoForcedWalk) \
-    X(FirstPerson)
+    X(FirstPerson) \
+    X(NpcClothing)

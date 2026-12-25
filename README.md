@@ -21,6 +21,7 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 | **Prone** | Hold crouch to go prone, using the game's own prone stance. Crawl, and get up with crouch or jump. | yes |
 | **NoForcedWalk** | Lets you run and sprint indoors and in shops, and lifts script speed limits outside missions. | yes |
 | **FirstPerson** | Adds the game's first-person camera to the camera-view cycle, on foot and in vehicles. | yes |
+| **NpcClothing** | Work in progress: will let you buy NPC-only and other-lead clothing in the game's own stores. This version only watches a shop visit and logs how the stock is built; optional experiments are off. | no |
 
 `fixes/HideStore` is a read-only probe of the pause menu. It isn't built into ViceFixes yet: there is no safe way to hide
 the Store row so far (see its NOTES.md).
