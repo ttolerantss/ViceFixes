@@ -896,7 +896,18 @@ bool readPad(int i, PadState& out) {
         out.rt = trig(5);
         return true;
     }
-    return g_pads.xinput && g_pads.xinput(DWORD(i), &out) == 0;
+    // XInput on an empty slot is slow (milliseconds), so a slot that had no pad is only asked again once a second.
+    if (!g_pads.xinput || i < 0 || i > 3) return false;
+    static uint64_t emptyUntil[4] = {};
+    const uint64_t now = nowMs();
+    if (emptyUntil[i] && now < emptyUntil[i]) return false;
+    if (g_pads.xinput(DWORD(i), &out) == 0) {
+        emptyUntil[i] = 0;
+        return true;
+    }
+    out = {};
+    emptyUntil[i] = now + 1000;
+    return false;
 }
 
 // Ticks each key / pad button has been down (255 = up).

@@ -14,7 +14,7 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 
 | Fix | What it does | On by default |
 |---|---|---|
-| **MoreVehicleStorage** | A roof box adds trunk space. Take the box off and the trunk goes back to normal; nothing in it is lost. | yes |
+| **MoreVehicleStorage** | A roof box adds trunk space, and bags you carry go on the back seats (one per seat, put in and taken out at the back doors). Take the box off and the trunk goes back to normal; nothing is ever lost. | yes |
 | **NoScreenFilter** | Takes off the vignette and the yellow-green color tint. Film grain, lens effects and heat haze are optional. A key shows the game's own look for comparison. | yes |
 | **QuitGame** | Adds a Quit Game row to the pause menu, with the game's own yes/no confirmation. | yes |
 | **HideStore** | Takes the Store row out of the pause menu. | yes |
@@ -22,7 +22,7 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 | **Prone** | Hold crouch to go prone (the game's crouch-hold prompt becomes "Prone"). Crawl, aim and shoot lying down; get up with crouch or jump. | yes |
 | **NoForcedWalk** | Lets you run and sprint indoors and in shops, and lifts script speed limits outside missions. | yes |
 | **FirstPerson** | Adds the game's own first-person camera to the camera menu, keeps it on, and sets its field of view. | yes |
-| **NpcClothing** | Work in progress: will let you buy NPC-only and other-lead clothing in the game's own stores. This version only watches a shop visit and logs how the stock is built; optional experiments are off. | yes |
+| **NpcClothing** | Sells about 3,800 NPC-only clothing pieces in the game's own clothing stores, next to similar store items. Needs VISE 0.9.9 or newer; on older VISE it does nothing. | yes |
 
 **NoFlightLimits warning:** far outside the map the game can crash with a GPU error. Save before you fly far out.
 
@@ -68,6 +68,8 @@ Credit to the people whose work made it possible:
 - [Realistic Trunks](https://github.com/Tokochev23/realistic-trunks) by Tokochev23 (MIT), the trunk method behind
   MoreVehicleStorage.
 - [Kerosene](https://github.com/ACDevkit/Kerosene) by ACDevkit (MIT), for reading a vehicle's fitted parts.
+- [Back-Seat-Bags](https://github.com/ZBGC/Back-Seat-Bags) by ZBGC (MIT), the back-seat bag storage in
+  MoreVehicleStorage.
 - [viceunbound](https://github.com/paulohenriquekavasouza/viceunbound) by paulohenriquekavasouza (MIT), the
   method and patches behind NoFlightLimits.
 - The openrage native database, for native names and ids.

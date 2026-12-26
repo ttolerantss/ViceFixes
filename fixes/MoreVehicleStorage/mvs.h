@@ -18,10 +18,29 @@ struct Config {
     int upgrade[kMaxBags + 1] = {};  // upgrade[normal bags] = bags with a roof box fitted (0: keep the normal size)
     uint32_t extraBoxes[32] = {};    // more items that count as a roof box (ExtraBoxItems=)
     int extraBoxCount = 0;
+
+    // Back seats (BackSeatBags=)
+    bool backSeats = true;
+    char textPut[128] = {};      // the walk-up button's words
+    char textTake[128] = {};
+    float seatX = 0.0f, seatY = 0.08f, seatZ = -0.135f;  // where a bag sits from the seat bone: right, forward, up (m)
+    float seatTurn = 1.5708f;                            // and its turn (radians)
+    float minSize = 0.18f;   // shorter carried things aren't bags (longest side, m)
+    float maxSize = 1.30f;   // longer ones don't fit a seat
+    float frontGap = 0.25f;  // the button starts this far behind the back door's front edge (m)
+    float reach = 0.85f;     // and covers this length of the car (m)
+    float sideReach = 0.90f; // how far from the car's side you can stand (m)
+    bool animation = false;  // let the character open/shut the door by hand (doesn't play in 1.0.2.1)
+    bool keepCar = true;     // the game doesn't clear away a car (or bag) with bags on its seats
 };
 const Config& cfg();
 void loadConfig();
 int largestUpgrade();  // the biggest trunk any setting asks for (0: none)
+
+// Back seats (backseat.cpp). start: false if they can't run (logged). tick/stop: script thread.
+bool backSeatStart();
+void backSeatTick(double dt);
+void backSeatStop();
 
 // The CVehicle of a script vehicle (the game's own resolver), 0 if none.
 uint64_t vehiclePtr(const vf::Entity& veh);

@@ -10,6 +10,8 @@
 // https://github.com/Tokochev23/realistic-trunks, commit d7aa453): its addresses, function bytes and slot names for
 // build 1.0.2.1. What's different here: the size depends on a fitted roof box instead of the vehicle model, and it runs
 // as a VISE plugin (VISE's register_hook) instead of a ViceHook one.
+//
+// Bags on the back seats, the fix's other half, live in backseat.cpp; start/tick/stop here run both.
 #include <windows.h>
 
 #include <algorithm>
@@ -433,10 +435,12 @@ void restoreTiers() {
     }
 }
 
-bool start() {
-    loadConfig();
+bool g_roofBox = false;  // the trunk part is running
+bool g_backSeats = false;
+
+bool startRoofBox() {
     if (!largestUpgrade()) {
-        LOG("no trunk size is set to grow in the [" MVS_ID "] settings: nothing to do");
+        LOG("no trunk size is set to grow in the [" MVS_ID "] settings: roof boxes change nothing");
         return false;
     }
     // The hooks go in before the trunks are enlarged, or every trunk would take the largest size.
@@ -449,14 +453,30 @@ bool start() {
     return true;
 }
 
+bool start() {
+    loadConfig();
+    g_roofBox = startRoofBox();
+    g_backSeats = backSeatStart();
+    if (!g_roofBox && !g_backSeats) {
+        LOG("neither roof boxes nor back seats can run: nothing to do");
+        return false;
+    }
+    return true;
+}
+
 void stop() {
-    // Trunks first: with the hooks gone, enlarged trunks would all take the largest size.
-    restoreTiers();
-    removeHooks();
+    if (g_backSeats) backSeatStop();
+    g_backSeats = false;
+    if (g_roofBox) {
+        // Trunks first: with the hooks gone, enlarged trunks would all take the largest size.
+        restoreTiers();
+        removeHooks();
+    }
+    g_roofBox = false;
     g_patchedAll = false;
 }
 
-void tick(double) {
+void roofBoxTick() {
     if (!g_patchedAll) {
         const int r = applyPatches();
         if (r == 0) {
@@ -498,21 +518,41 @@ void tick(double) {
     }
 }
 
+void tick(double dt) {
+    if (g_roofBox) roofBoxTick();
+    if (g_backSeats) backSeatTick(dt);
+}
+
 }  // namespace
 }  // namespace mvs
 
 VF_FIX(MoreVehicleStorage) = {
     MVS_ID,
     "More Vehicle Storage",
-    "A roof box adds trunk space; take it off and the trunk is back to normal. Nothing in it is lost.",
-    "0.2.0",
+    "A roof box adds trunk space, and bags you carry go on the back seats. Nothing is ever lost.",
+    "0.3.0",
     true,
     "; More items that count as a roof box, as hex hashes separated by commas (e.g. ExtraBoxItems=6F81E772,DB1AE10B).\r\n"
     "; The roof boxes of the 40 vehicles that have one are built in.\r\n"
     "ExtraBoxItems=\r\n"
     "; Bags a trunk takes with a roof box fitted, by its normal size (the game's trunks take 2, 3, 4, 6 or 10).\r\n"
     "; Up to 25. The same number leaves that size alone.\r\n"
-    "Trunk2=4\r\nTrunk3=4\r\nTrunk4=6\r\nTrunk6=10\r\nTrunk10=16\r\n",
+    "Trunk2=4\r\nTrunk3=4\r\nTrunk4=6\r\nTrunk6=10\r\nTrunk10=16\r\n"
+    "; Back seats: carry a bag to a back door of a parked car (4+ seats) and use the prompt. One bag per seat.\r\n"
+    "BackSeatBags=1\r\n"
+    "; The prompt's words.\r\n"
+    "PutText=Put Bag on Back Seat\r\nTakeText=Take Bag\r\n"
+    "; Where a bag sits from the seat: right, forward, up (meters), and its turn (radians).\r\n"
+    "SeatOffsetX=0.0\r\nSeatOffsetY=0.08\r\nSeatOffsetZ=-0.135\r\nSeatTurn=1.5708\r\n"
+    "; Carried things shorter or longer than these (longest side, meters) aren't bags for a seat.\r\n"
+    "MinBagSize=0.18\r\nMaxBagSize=1.30\r\n"
+    "; The prompt starts FrontGap meters behind the back door's front edge (so the front door stays free), covers\r\n"
+    "; Reach meters of the car from there, and works up to SideReach meters from the car's side.\r\n"
+    "FrontGap=0.25\r\nReach=0.85\r\nSideReach=0.90\r\n"
+    "; 1: the character tries to open and shut the door by hand (doesn't play in game version 1.0.2.1 yet).\r\n"
+    "DoorAnimation=0\r\n"
+    "; 1: the game doesn't clear away a car with bags on its seats.\r\n"
+    "KeepCar=1\r\n",
     mvs::start,
     mvs::tick,
     mvs::stop,

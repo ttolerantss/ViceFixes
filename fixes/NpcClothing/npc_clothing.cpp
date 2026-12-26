@@ -1,28 +1,26 @@
-// NPC Clothing in Shops: meant to let Jason and Lucia buy, in the game's own clothing stores, pieces the game only puts
-// on NPCs or on the other lead.
+// NPC Clothing in Shops: the game's own clothing stores sell pieces the game otherwise only puts on NPCs.
 //
-// THIS BUILD IS A PROBE. It does not add NPC clothing to any shop yet.
+// The pieces (npc_pieces.inc, made by tools/gen_pieces.py) are NPC kit pieces that have no item record of their own.
+// For each one, at the start of a session, VISE's clothing natives (VISE 0.9.9 or newer) are asked to:
+//   1. give it an item record, cloned from a stand-in item of the same kind and body that the stores already sell
+//      (VISE::_ITEM_INFO_ADD), and to wear the piece's own kit instead of the stand-in's (VISE::_ITEM_OWN_KIT);
+//   2. list it right after its stand-in in every store rack and wardrobe list that holds the stand-in
+//      (VISE::_ITEM_SET_ADD_LIKE), and put it on sale there at a price (VISE::_STORE_ITEM_ADD);
+//   3. name it (VISE::_ITEM_SET_NAME).
+// A purchase then goes through the game's own store flow; VISE answers the purchase's unlock check for its items.
+// Once the player owns a piece it goes on VISE's preload list (VISE::_ITEM_INFO_PRELOAD), so its record exists again
+// before the next save loads and the save keeps it.
 //
-// GTA VI 1.0.2.1 has no GTA V style component natives (no SET_PED_COMPONENT_VARIATION, no drawable counts). Clothing is
-// item based: items of the item database (ITEMDATABASE_*), owned in the player's inventory (INVENTORY_*), gated by
-// unlocks (UNLOCK_*) and tags (_ITEMDATABASE_DOES_ITEM_HAVE_TAG), shown on peds through outfit collections and kits.
-// Shop stock is built by the shop scripts from those natives, so the way to widen stock is to change what those natives
-// answer while a clothing shop is open. Which answers matter is not known without a run in game.
+// An NPC piece's kit is only known to the game while a kit that defines it is registered, which happens when an NPC of
+// a model wearing it is around. So while a list holding pieces is open (a store rack or the wardrobe), and while the
+// player wears a piece, the fix asks for look 0 of a ped model whose kit defines the piece, every few seconds, the way a
+// ped of that model would (a "pin"). The game then knows the piece and can show and dress it.
 //
-// What it does:
-//  1. Passive watch (always, while running). It hooks the script handlers of the natives a shop script would use to
-//     build and sell its stock. Every hook calls the game's own handler first and, by default, changes nothing. While a
-//     shop is open (between the game's _TELEMETRY_SHOP_ENTRY and _TELEMETRY_SHOP_EXIT calls, or between two presses of
-//     CaptureKey) it records which items, tags and unlocks the shop script asked about and what the game answered.
-//     When the shop closes it logs a summary: how many distinct items the shop looked at (its stock), how many it
-//     found locked or invisible, which tags it filtered on, and what a purchase sent to the inventory.
-//  2. Experiments, all OFF by default (ini only): while a shop the probe saw is open, answer "unlocked/visible" to
-//     every unlock query (UnlockInShops=1), or force chosen item tags to yes/no (ForceTagsTrue= / ForceTagsFalse=).
-//     These change only what the shop script is told, only during a shop visit. They can make a shop sell items the
-//     game had locked, and a bought item is a normal item of the game's own database, so a save keeps no foreign data.
-//     They are still untested; see NOTES.md before using them, and keep a save backup.
+// With DebugLog=1 the old shop probe also runs (natives a shop asks while it is open, logged at the shop's exit) with
+// its opt-in experiments. Nothing of it runs otherwise.
 //
-// stop() removes every hook; nothing in memory is left changed.
+// stop() takes every piece off sale again (VISE::_STORE_ITEM_SHOW) and removes the hooks. The records VISE made stay
+// until the game closes; owned pieces stay owned.
 #include <windows.h>
 
 #include <atomic>
@@ -40,13 +38,476 @@
 namespace nc {
 namespace {
 
-// ---- natives called directly (start only) ----------------------------------------------------------------------------
+// ---- the pieces --------------------------------------------------------------------------------------------------------
+struct PieceKind {
+    const char* name;
+};
+struct Piece {
+    uint32_t item;   // the piece's item hash (= its kit hash)
+    uint32_t stand;  // the stand-in item its record is cloned from and that it is listed beside
+    uint64_t model;  // a ped model whose kit defines the piece
+    uint8_t kind;    // index into kKinds
+    uint8_t body;    // 1 men's (Jason), 2 women's (Lucia)
+    const char* name;
+};
+#include "npc_pieces.inc"
+constexpr int kPieceCount = int(sizeof(kPieces) / sizeof(kPieces[0]));
+constexpr int kKindCount = int(sizeof(kKinds) / sizeof(kKinds[0]));
+
+// Default prices in dollars, by kind (the order of kKinds).
+const int kKindPrice[] = {35, 55, 50, 60, 120, 70, 40, 60, 90, 70, 65, 45, 55, 35,
+                          40, 85, 15, 30, 90, 30, 60, 80, 150, 200, 90, 120, 35, 75};
+static_assert(sizeof(kKindPrice) / sizeof(kKindPrice[0]) == sizeof(kKinds) / sizeof(kKinds[0]), "a price per kind");
+
+int findPiece(uint32_t item) {
+    int lo = 0, hi = kPieceCount - 1;
+    while (lo <= hi) {
+        const int mid = (lo + hi) / 2;
+        if (kPieces[mid].item == item) return mid;
+        if (kPieces[mid].item < item) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return -1;
+}
+
+// ---- natives ------------------------------------------------------------------------------------------------------------
+constexpr uint64_t kInventoryIdFromPed = 0x5C09919CEC2DCB5Dull;  // INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED (ped) -> int
+constexpr uint64_t kItemQuantity = 0x0368842118780FA2ull;        // INVENTORY::_INVENTORY_GET_ITEM_QUANTITY_WITH_ITEMID (inv, item, bool) -> int
+// VISE clothing natives (vise_core 0.9.9+, docs/native-wardrobe-store.md). Only the low 32 bits of each argument count.
+constexpr uint64_t kViseInfoAdd = 0x5649534549494144ull;    // VISE::_ITEM_INFO_ADD (item, template) -> 1 / 0
+constexpr uint64_t kViseOwnKit = 0x56495345494B4954ull;     // VISE::_ITEM_OWN_KIT (item) -> 1 / 0 / -1 not ready
+constexpr uint64_t kViseAddLike = 0x564953455341444Cull;    // VISE::_ITEM_SET_ADD_LIKE (item, template) -> lists, -1 not ready, -2 fault
+constexpr uint64_t kViseStoreAdd = 0x5649534553544941ull;   // VISE::_STORE_ITEM_ADD (item, price, template) -> 1..4 ok, negative no
+constexpr uint64_t kViseStoreShow = 0x5649534553545348ull;  // VISE::_STORE_ITEM_SHOW (item, on) -> 1 / 0 / -1
+constexpr uint64_t kViseSetName = 0x56495345494E414Dull;    // VISE::_ITEM_SET_NAME (item, words*) -> 1
+constexpr uint64_t kVisePreload = 0x5649534549505245ull;    // VISE::_ITEM_INFO_PRELOAD (item, template) -> 1 / 0 / -1
+
+bool viseHas(const char* name) {
+    const vise_host_api_v1* h = vf::host();
+    if (!h || h->abi_minor < 1 || !h->resolve_native_name) return false;
+    uint64_t hash = 0;
+    const vise_str_view_t s{name, strlen(name)};
+    return h->resolve_native_name(h->ctx, s, &hash) == VISE_OK && hash != 0;
+}
+
+// ---- game routines for the pins and for reading what the player wears (build 1.0.2.1) --------------------------------
+// From Kerosene (MIT) src/metaped.cpp and src/looks.cpp; the first bytes were read again in the 1.0.2.1 exe.
+constexpr uint64_t kResolveRva = 0x0526E340;  // CPed* (const u64 ref[2])
+constexpr uint64_t kMetaRva = 0x00FE83B0;     // MetaPed object (u32 ecs handle); ped +0x9C holds the handle
+constexpr uint64_t kModelRva = 0x000BF810;    // model record (u64 model, u32* number out, u8 1)
+constexpr uint64_t kLookRva = 0x05B56080;     // look `index` of model `number` as a 12-byte key (u8 key[12] out, number, index)
+constexpr uint64_t kRequestRva = 0x007A0E80;  // asks for an asset's files (key* out, const key*, 0, pos[4], delegate*, delegate*)
+const uint8_t kResolveCode[] = {0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0x86, 0x8F, 0x1C, 0xFB, 0x48, 0x85};
+const uint8_t kMetaCode[] = {0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00};
+const uint8_t kModelCode[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x85, 0xC9, 0x74, 0x4B, 0x44, 0x8B, 0x15};
+const uint8_t kLookCode[] = {0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x89, 0xCE, 0xC7, 0x41, 0x08, 0x00, 0x00, 0x03, 0xFF};
+const uint8_t kRequestCode[] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x78, 0x4C, 0x89, 0xC8, 0x4C, 0x8B, 0x8C, 0x24, 0xB8};
+constexpr uint32_t kPedEcsOff = 0x9C, kMetaCountOff = 0x160, kMetaBlocksOff = 0x168, kMetaEntrySize = 0x28;
+constexpr uint32_t kDefItemOff = 0x50, kNoModel = 0x3FFFFF;
+
+struct Delegate {
+    const void* ctx;
+    uint64_t invoke, copy, destroy;
+};
+using ResolveFn = uint64_t (*)(const void*);
+using MetaFn = uint64_t (*)(uint32_t);
+using ModelFn = uint64_t (*)(uint64_t, uint32_t*, uint8_t);
+using LookFn = uint8_t* (*)(uint8_t*, uint32_t, uint32_t);
+using RequestFn = void* (*)(uint8_t*, const uint8_t*, uint32_t, const float*, const Delegate*, const Delegate*);
+
+bool g_canPin = false;   // the model, look and request routines are the build's
+bool g_canRead = false;  // the resolver and MetaPed routines are the build's
+bool g_routineFault = false;
+
+// 1 asked, 0 no such model / look or the game turned it away, -1 a fault. No C++ objects here (SEH).
+int guardedPin(uint64_t model) {
+    alignas(16) uint8_t key[16] = {};
+    alignas(16) uint8_t out[16] = {};
+    alignas(16) float pos[4] = {};
+    alignas(16) Delegate none[2] = {};
+    __try {
+        uint32_t number = kNoModel;
+        const uint64_t record = reinterpret_cast<ModelFn>(vf::rva(kModelRva))(model, &number, 1);
+        number &= kNoModel;
+        if (!record || number == kNoModel) return 0;
+        reinterpret_cast<LookFn>(vf::rva(kLookRva))(key, number, 0);
+        uint32_t id = 0;
+        memcpy(&id, key, 4);
+        if (!id) return 0;
+        reinterpret_cast<RequestFn>(vf::rva(kRequestRva))(out, key, 0, pos, &none[0], &none[1]);
+        return memcmp(out, key, 12) == 0 ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+// The player's MetaPed object, 0 if it can't be had. -1 in *fault on a fault.
+uint64_t guardedMetaOf(uint64_t a, uint64_t b, int* fault) {
+    alignas(16) uint64_t ref[2] = {a, b};
+    __try {
+        const uint64_t ped = reinterpret_cast<ResolveFn>(vf::rva(kResolveRva))(ref);
+        if (!ped) return 0;
+        uint32_t ecs = 0;
+        if (!vf::readMem(reinterpret_cast<const void*>(ped + kPedEcsOff), &ecs, 4) || !ecs) return 0;
+        return reinterpret_cast<MetaFn>(vf::rva(kMetaRva))(ecs);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        *fault = -1;
+        return 0;
+    }
+}
+// The items of the MetaPed components (at most cap). -1 if unreadable.
+int readWornItems(uint64_t meta, uint32_t* out, int cap) {
+    uint32_t count = 0;
+    if (!vf::readMem(reinterpret_cast<const void*>(meta + kMetaCountOff), &count, 4) || count > 512) return -1;
+    int n = 0;
+    for (uint32_t i = 0; i < count && n < cap; ++i) {
+        uint64_t block = 0, def = 0;
+        uint32_t item = 0;
+        if (!vf::readMem(reinterpret_cast<const void*>(meta + kMetaBlocksOff + uint64_t(i / 3) * 8), &block, 8) || !block) return -1;
+        if (!vf::readMem(reinterpret_cast<const void*>(block + uint64_t(i % 3) * kMetaEntrySize), &def, 8) || !def) return -1;
+        if (!vf::readMem(reinterpret_cast<const void*>(def + kDefItemOff), &item, 4)) return -1;
+        if (item) out[n++] = item;
+    }
+    return n;
+}
+
+// ---- settings -----------------------------------------------------------------------------------------------------------
+struct Config {
+    int pricePercent = 100;
+    bool free = false;
+    bool names = true;
+    bool men = true, women = true;
+    int perTick = 24;
+    int maxPins = 32;
+};
+Config g_cfg;
+
+int priceOf(const Piece& p) {
+    if (g_cfg.free) return 0;
+    const int base = p.kind < kKindCount ? kKindPrice[p.kind] : 50;
+    const long long v = (long long)base * g_cfg.pricePercent / 100;
+    return v < 0 ? 0 : v > 1000000 ? 1000000 : int(v);
+}
+
+// ---- registration (script thread) ----------------------------------------------------------------------------------------
+enum State : uint8_t { kPending, kAdded, kListed, kOnSale, kHidden, kSkipped, kRefused };
+uint8_t g_state[kPieceCount];           // kept across stop/start: VISE's records last the whole game session
+uint8_t g_tries[kPieceCount];
+bool g_preloaded[kPieceCount];
+bool g_viseFault = false;
+bool g_sessionStarted = false;
+int g_cursor = 0;
+ULONGLONG g_nextPass = 0;
+int g_passes = 0;
+bool g_summaryDone = false;
+int g_ownCursor = 0;
+int g_inventory = -1;
+ULONGLONG g_nextInventory = 0;
+
+bool wanted(const Piece& p) { return (p.body == 1 && g_cfg.men) || (p.body == 2 && g_cfg.women); }
+
+// One step further for piece i. Returns false when VISE said "not ready" (try the piece again on a later pass).
+bool advance(int i) {
+    const Piece& p = kPieces[i];
+    if (g_state[i] == kPending) {
+        vf::Native n;
+        n.arg(uint64_t(p.item)).arg(uint64_t(p.stand));
+        if (!n.call(kViseInfoAdd)) return false;
+        if (n.retInt() != 1) {
+            g_state[i] = kRefused;
+            DBG("record for %08X (%s) refused (stand-in %08X)", p.item, p.name, p.stand);
+            return true;
+        }
+        vf::Native k;
+        k.arg(uint64_t(p.item));
+        if (k.call(kViseOwnKit) && k.retInt() != 1) DBG("own kit for %08X answered %d", p.item, k.retInt());
+        if (g_cfg.names && p.name && *p.name) {
+            char words[96];
+            snprintf(words, sizeof(words), "%s", p.name);
+            vf::Native nm;
+            nm.arg(uint64_t(p.item)).arg(uint64_t(reinterpret_cast<uintptr_t>(words)));
+            if (nm.call(kViseSetName) && nm.retInt() != 1) DBG("name for %08X answered %d", p.item, nm.retInt());
+        }
+        g_state[i] = kAdded;
+    }
+    if (g_state[i] == kAdded) {
+        vf::Native n;
+        n.arg(uint64_t(p.item)).arg(uint64_t(p.stand));
+        if (!n.call(kViseAddLike)) return false;
+        const int r = n.retInt();
+        if (r == -2) {
+            g_viseFault = true;
+            LOG("VISE reported a fault adding pieces to the lists; no more pieces are added this session");
+            return true;
+        }
+        if (r < 0) return false;  // the lists aren't loaded yet
+        if (r == 0 && g_tries[i] < 3) {
+            ++g_tries[i];  // its stand-in may not be on any list yet; ask again later
+            return false;
+        }
+        g_state[i] = kListed;
+    }
+    if (g_state[i] == kListed) {
+        vf::Native n;
+        n.arg(uint64_t(p.item)).arg(uint64_t(priceOf(p))).arg(uint64_t(p.stand));
+        if (!n.call(kViseStoreAdd)) return false;
+        const int r = n.retInt();
+        if (r < 0 && g_tries[i] < 6) {
+            ++g_tries[i];
+            return false;
+        }
+        if (r < 1 || r > 4) {
+            g_state[i] = kRefused;
+            DBG("sale of %08X (%s) refused: %d", p.item, p.name, r);
+            return true;
+        }
+        g_state[i] = kOnSale;
+    }
+    if (g_state[i] == kHidden) {
+        vf::Native n;
+        n.arg(uint64_t(p.item)).arg(uint64_t(1));
+        if (!n.call(kViseStoreShow)) return false;
+        g_state[i] = kOnSale;
+    }
+    return true;
+}
+
+void summary() {
+    int onSale = 0, men = 0, women = 0, refused = 0, waiting = 0;
+    for (int i = 0; i < kPieceCount; ++i) {
+        switch (g_state[i]) {
+        case kOnSale:
+            ++onSale;
+            (kPieces[i].body == 1 ? men : women)++;
+            break;
+        case kRefused: ++refused; break;
+        case kSkipped: break;
+        default: ++waiting; break;
+        }
+    }
+    LOG("%d NPC pieces on sale in the clothing stores (%d men's, %d women's)", onSale, men, women);
+    if (refused) LOG("  %d pieces refused (stand-in unknown or no sale record); DebugLog=1 lists them", refused);
+    if (waiting) LOG("  %d pieces not added yet (VISE not ready); asked again", waiting);
+}
+
+void registerTick() {
+    if (g_viseFault) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_nextPass) return;
+    int budget = g_cfg.perTick;
+    bool left = false;
+    while (budget > 0 && g_cursor < kPieceCount) {
+        const int i = g_cursor++;
+        const uint8_t s = g_state[i];
+        if (s == kOnSale || s == kRefused || s == kSkipped) continue;
+        if (!wanted(kPieces[i])) {
+            g_state[i] = kSkipped;
+            continue;
+        }
+        --budget;
+        if (!advance(i)) left = true;
+        if (g_viseFault) return;
+    }
+    if (g_cursor < kPieceCount) return;
+    // A pass over every piece is through.
+    g_cursor = 0;
+    ++g_passes;
+    bool more = left;
+    for (int i = 0; i < kPieceCount && !more; ++i)
+        more = g_state[i] == kPending || g_state[i] == kAdded || g_state[i] == kListed || g_state[i] == kHidden;
+    if (!more || g_passes >= 60) {
+        if (!g_summaryDone) summary();
+        g_summaryDone = true;
+        g_nextPass = more ? now + 30000 : ~0ull;  // every half minute while some still wait
+        if (!more) g_passes = 0;
+    } else {
+        g_nextPass = now + 2000;
+    }
+}
+
+// Owned pieces go on VISE's preload list (once a session each), so the next game start knows them before the save loads.
+void ownedTick() {
+    const ULONGLONG now = GetTickCount64();
+    if (now >= g_nextInventory) {
+        g_nextInventory = now + 10000;
+        const vf::Entity ped = vf::playerPed();
+        g_inventory = -1;
+        if (ped.valid()) {
+            vf::Native n;
+            n.arg(ped);
+            if (n.call(kInventoryIdFromPed)) g_inventory = n.retInt();
+        }
+    }
+    if (g_inventory < 0) return;
+    for (int k = 0; k < 16; ++k) {
+        const int i = g_ownCursor;
+        g_ownCursor = (g_ownCursor + 1) % kPieceCount;
+        if (g_state[i] != kOnSale || g_preloaded[i]) continue;
+        vf::Native q;
+        q.arg(g_inventory).arg(uint64_t(kPieces[i].item)).arg(true);
+        if (!q.call(kItemQuantity) || q.retInt() <= 0) continue;
+        vf::Native pl;
+        pl.arg(uint64_t(kPieces[i].item)).arg(uint64_t(kPieces[i].stand));
+        if (pl.call(kVisePreload) && pl.retInt() == 1) {
+            g_preloaded[i] = true;
+            LOG("owned: %08X (%s), kept for the next game start", kPieces[i].item, kPieces[i].name);
+        } else {
+            DBG("preload of %08X answered %d", kPieces[i].item, pl.retInt());
+        }
+    }
+}
+
+// ---- pins (script thread; the list hook only queues) ---------------------------------------------------------------------
+struct Pin {
+    uint64_t model;
+    ULONGLONG used, nextAsk;
+    bool worn;
+};
+constexpr int kPinCap = 64;
+constexpr ULONGLONG kPinAskEvery = 3000, kPinIdle = 120000;
+Pin g_pins[kPinCap];
+int g_pinCount = 0;
+int g_pinRefusals = 0;
+
+SRWLOCK g_wantLock = SRWLOCK_INIT;
+constexpr int kWantCap = 256;
+int g_want[kWantCap];
+int g_wantCount = 0;
+
+void queueWant(int piece) {
+    AcquireSRWLockExclusive(&g_wantLock);
+    bool have = false;
+    for (int i = 0; i < g_wantCount && !have; ++i) have = g_want[i] == piece;
+    if (!have && g_wantCount < kWantCap) g_want[g_wantCount++] = piece;
+    ReleaseSRWLockExclusive(&g_wantLock);
+}
+
+void keepPin(uint64_t model, bool worn, ULONGLONG now) {
+    for (int i = 0; i < g_pinCount; ++i)
+        if (g_pins[i].model == model) {
+            g_pins[i].used = now;
+            g_pins[i].worn = g_pins[i].worn || worn;
+            return;
+        }
+    if (g_pinCount >= g_cfg.maxPins) {
+        // Let the least recently needed pin go, never one for a piece the player wears.
+        int drop = -1;
+        for (int i = 0; i < g_pinCount; ++i)
+            if (!g_pins[i].worn && (drop < 0 || g_pins[i].used < g_pins[drop].used)) drop = i;
+        if (drop < 0) return;
+        g_pins[drop] = g_pins[--g_pinCount];
+    }
+    g_pins[g_pinCount++] = Pin{model, now, now, worn};
+}
+
+void wornCheck(ULONGLONG now) {
+    static ULONGLONG next = 0;
+    if (!g_canRead || g_routineFault || now < next) return;
+    next = now + 2000;
+    for (int i = 0; i < g_pinCount; ++i) g_pins[i].worn = false;
+    const vf::Entity ped = vf::playerPed();
+    if (!ped.valid()) return;
+    int fault = 0;
+    const uint64_t meta = guardedMetaOf(ped.a, ped.b, &fault);
+    if (fault) {
+        g_routineFault = true;
+        LOG("reading what the player wears faulted; pins for worn pieces are off this session");
+        return;
+    }
+    if (!meta) return;
+    uint32_t items[128];
+    const int n = readWornItems(meta, items, 128);
+    for (int k = 0; k < n; ++k) {
+        const int i = findPiece(items[k]);
+        if (i >= 0) keepPin(kPieces[i].model, true, now);
+    }
+}
+
+void pinTick() {
+    if (!g_canPin || g_routineFault) return;
+    const ULONGLONG now = GetTickCount64();
+    int want[kWantCap];
+    int n = 0;
+    AcquireSRWLockExclusive(&g_wantLock);
+    n = g_wantCount;
+    memcpy(want, g_want, sizeof(int) * size_t(n));
+    g_wantCount = 0;
+    ReleaseSRWLockExclusive(&g_wantLock);
+    for (int k = 0; k < n; ++k) keepPin(kPieces[want[k]].model, false, now);
+    wornCheck(now);
+
+    for (int i = 0; i < g_pinCount;) {
+        Pin& p = g_pins[i];
+        if (!p.worn && now - p.used > kPinIdle) {
+            g_pins[i] = g_pins[--g_pinCount];
+            continue;
+        }
+        if (now >= p.nextAsk) {
+            p.nextAsk = now + kPinAskEvery;
+            const int r = guardedPin(p.model);
+            if (r < 0) {
+                g_routineFault = true;
+                LOG("asking for an NPC kit faulted; kit pins are off this session (pieces may show locked)");
+                return;
+            }
+            if (r == 0) {
+                if (g_pinRefusals++ < 20) DBG("model %016llX: no look to ask for, pin dropped", (unsigned long long)p.model);
+                g_pins[i] = g_pins[--g_pinCount];
+                continue;
+            }
+        }
+        ++i;
+    }
+}
+
+// _ITEMDATABASE_GET_ITEM_SET_ENTRIES (shop type, node, int) -> {const entry* entries; u32 count; u32 stride} in two
+// return cells; 24-byte entries, item hash first. A store rack or a wardrobe list asks it when it opens.
+constexpr uint64_t kSetEntriesRva = 0x03E8DA00;
+const uint8_t kSetEntriesCode[] = {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x83, 0x79, 0x10, 0x00, 0x48, 0x89, 0xCE, 0x78, 0x44};
+using HandlerFn = void (*)(void* ctx);
+HandlerFn g_origSetEntries = nullptr;
+vise_handle_t g_setEntriesHook{};
+std::atomic<bool> g_listWatch{false};
+
+void afterSetEntries(void* ctx) {
+    uint64_t retAt = 0;
+    int32_t sign = 0;
+    if (!vf::readMem(static_cast<const uint8_t*>(ctx) + 8, &retAt, 8) ||
+        !vf::readMem(static_cast<const uint8_t*>(ctx) + 0x10, &sign, 4) || sign < 0 || !retAt)
+        return;
+    struct Span {
+        uint64_t entries;
+        uint32_t count, stride;
+    } span{};
+    if (!vf::readMem(reinterpret_cast<const void*>(retAt), &span, sizeof(span))) return;
+    if (!span.entries || span.stride != 24 || span.count == 0 || span.count > 20000) return;
+    uint8_t chunk[24 * 64];
+    int found = 0;
+    for (uint32_t at = 0; at < span.count && found < 64; at += 64) {
+        const uint32_t take = span.count - at < 64 ? span.count - at : 64;
+        if (!vf::readMem(reinterpret_cast<const void*>(span.entries + uint64_t(at) * 24), chunk, size_t(take) * 24)) return;
+        for (uint32_t e = 0; e < take && found < 64; ++e) {
+            uint32_t item = 0;
+            memcpy(&item, chunk + e * 24, 4);
+            const int i = findPiece(item);
+            if (i >= 0) {
+                queueWant(i);
+                ++found;
+            }
+        }
+    }
+}
+void setEntriesDetour(void* ctx) {
+    g_origSetEntries(ctx);
+    if (g_listWatch.load(std::memory_order_relaxed)) afterSetEntries(ctx);
+}
+
+// =========================================================================================================================
+// The shop probe (DebugLog=1 only): unchanged from 0.1.0 apart from being optional.
+// =========================================================================================================================
 constexpr uint64_t kPlayerId = 0xBE0F39BFDF49C015ull;              // PLAYER::PLAYER_ID () -> int
 constexpr uint64_t kGetPlayerCharacterHash = 0x6BB683FC651CCE47ull;  // PLAYER::_GET_PLAYER_CHARACTER_HASH (int) -> hash
 constexpr uint64_t kGetPartnerCharacterHash = 0xD619914E19AA62DDull; // PLAYER::_GET_PARTNER_PLAYER_CHARACTER_HASH () -> hash
-constexpr uint64_t kInventoryIdFromPed = 0x5C09919CEC2DCB5Dull;     // INVENTORY::_INVENTORY_GET_INVENTORY_ID_FROM_PED (ped)
 
-// ---- watched native handlers (RVAs for 1.0.2.1) ----------------------------------------------------------------------
 // Every handler has the same shape: void handler(ctx), ctx+0 -> argument cells (8 bytes each), ctx+8 -> return cell,
 // ctx+0x10 = int; negative means the "name query" path, which writes the native's hash into the first cell. The
 // expected bytes run from the entry through the `js` to that path.
@@ -91,16 +552,14 @@ const Watch kWatch[kWatchCount] = {
 };
 #undef P2
 
-using HandlerFn = void (*)(void* ctx);
-HandlerFn g_orig[kWatchCount] = {};       // written by VISE before a hook goes live; never cleared (VISE keeps it valid)
+HandlerFn g_orig[kWatchCount] = {};  // written by VISE before a hook goes live; never cleared (VISE keeps it valid)
 vise_handle_t g_hook[kWatchCount] = {};
 std::atomic<uint64_t> g_calls[kWatchCount];
 std::atomic<int> g_rareLogged[kWatchCount];
 constexpr int kMaxRareLines = 60;  // per native, per game session
 
-// ---- settings -------------------------------------------------------------------------------------------------------
 constexpr int kMaxList = 16;
-struct Config {
+struct ProbeConfig {
     int captureKey = 0;
     bool unlockInShops = false;
     uint32_t forceTrue[kMaxList] = {};
@@ -111,7 +570,7 @@ struct Config {
     int shopCount = 0;
     int listLimit = 300;
 };
-Config g_cfg;
+ProbeConfig g_pcfg;
 
 int parseHexList(const char* key, uint32_t* out) {
     char v[512];
@@ -135,8 +594,7 @@ bool inList(const uint32_t* list, int n, uint32_t v) {
     return false;
 }
 
-// ---- capture state (any thread) -------------------------------------------------------------------------------------
-std::atomic<bool> g_running{false};
+std::atomic<bool> g_probeRunning{false};
 std::atomic<bool> g_capturing{false};
 std::atomic<bool> g_dumpPending{false};
 std::atomic<bool> g_manual{false};
@@ -148,7 +606,7 @@ std::atomic<int> g_overrides{0};
 struct Entry {
     uint32_t a0, a1, a2, ret;
     uint32_t count;
-    int16_t kind;  // -1 = empty
+    int16_t kind;     // -1 = empty
     int16_t changed;  // an experiment changed the answer
 };
 constexpr int kTableSize = 16384;  // power of two
@@ -197,7 +655,6 @@ void beginCapture(uint32_t shop, bool manual) {
     g_capturing.store(true);
 }
 
-// ---- reading a handler's context (SEH: the cells are script memory) -------------------------------------------------
 struct Ctx {
     uint64_t* args;
     uint64_t* ret;
@@ -240,7 +697,6 @@ bool setRet(const Ctx& c, uint64_t v) {
         return false;
     }
 }
-// The 32-bit value a cell points at (a script "Hash*" / "int*" out argument), or 0.
 uint32_t pointee(uint64_t p) {
     if (p < 0x10000 || (p >> 47)) return 0;
     uint32_t v = 0;
@@ -261,15 +717,14 @@ void hexOf(uint64_t p, size_t n, char* out, size_t cap) {
 bool experimentsApply() {
     const uint32_t shop = g_shop.load();
     if (!shop || g_manual.load()) return false;
-    return g_cfg.shopCount == 0 || inList(g_cfg.shops, g_cfg.shopCount, shop);
+    return g_pcfg.shopCount == 0 || inList(g_pcfg.shops, g_pcfg.shopCount, shop);
 }
 
 bool rareLine(int kind) { return g_rareLogged[kind].fetch_add(1) < kMaxRareLines; }
 
-// ---- after the game's handler ran -----------------------------------------------------------------------------------
 void after(int kind, void* ctx) {
     g_calls[kind].fetch_add(1, std::memory_order_relaxed);
-    if (!g_running.load(std::memory_order_relaxed)) return;
+    if (!g_probeRunning.load(std::memory_order_relaxed)) return;
     const bool capturing = g_capturing.load(std::memory_order_relaxed);
     if (!capturing && !kWatch[kind].rare) return;
     Ctx c{};
@@ -284,7 +739,7 @@ void after(int kind, void* ctx) {
     switch (kind) {
     case kShopEntry: {
         const uint32_t shop = uint32_t(a[0]);
-        LOG("shop opened: 0x%08X (capture %s)", shop, g_capturing.load() ? "continues" : "starts");
+        DBG("shop opened: 0x%08X (capture %s)", shop, g_capturing.load() ? "continues" : "starts");
         if (!g_capturing.load()) beginCapture(shop, false);
         else g_shop.store(shop);
         return;
@@ -294,14 +749,14 @@ void after(int kind, void* ctx) {
             g_capturing.store(false);
             g_dumpPending.store(true);
         }
-        LOG("shop closed");
+        DBG("shop closed");
         return;
     case kViewedCategory:
-        if (rareLine(kind)) LOG("shop category viewed: 0x%08X", uint32_t(a[0]));
+        if (rareLine(kind)) DBG("shop category viewed: 0x%08X", uint32_t(a[0]));
         return;
     case kUnlocked:
     case kVisible:
-        if (capturing && g_cfg.unlockInShops && (r & 0xFF) == 0 && experimentsApply() && setRet(c, 1)) {
+        if (capturing && g_pcfg.unlockInShops && (r & 0xFF) == 0 && experimentsApply() && setRet(c, 1)) {
             changed = true;
             g_overrides.fetch_add(1);
         }
@@ -309,15 +764,15 @@ void after(int kind, void* ctx) {
     case kHasTag: {
         const uint32_t tag = uint32_t(a[1]);
         if (capturing && experimentsApply()) {
-            if ((r & 0xFF) == 0 && inList(g_cfg.forceTrue, g_cfg.forceTrueCount, tag) && setRet(c, 1)) changed = true;
-            else if ((r & 0xFF) != 0 && inList(g_cfg.forceFalse, g_cfg.forceFalseCount, tag) && setRet(c, 0)) changed = true;
+            if ((r & 0xFF) == 0 && inList(g_pcfg.forceTrue, g_pcfg.forceTrueCount, tag) && setRet(c, 1)) changed = true;
+            else if ((r & 0xFF) != 0 && inList(g_pcfg.forceFalse, g_pcfg.forceFalseCount, tag) && setRet(c, 0)) changed = true;
             if (changed) g_overrides.fetch_add(1);
         }
         break;
     }
     case kCreateCollection:
         if (rareLine(kind)) {
-            LOG("%s(%llX %llX %llX %llX %llX %llX %llX %llX %llX %llX %llX) -> %lld; size out %u", kWatch[kind].name,
+            DBG("%s(%llX %llX %llX %llX %llX %llX %llX %llX %llX %llX %llX) -> %lld; size out %u", kWatch[kind].name,
                 a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10], (long long)int32_t(r), pointee(a[8]));
             char hx[200];
             hexOf(a[2], 48, hx, sizeof(hx));
@@ -325,14 +780,13 @@ void after(int kind, void* ctx) {
         }
         break;
     case kComponentItem:
-        // (collection, index, &key): keep the key the game wrote, not the pointer.
         a[2] = pointee(a[2]);
         break;
     case kInvFilter:
         if (rareLine(kind)) {
             char hx[200];
             hexOf(a[1], 48, hx, sizeof(hx));
-            LOG("%s(inventory %lld) -> %lld, %u items; filter: %s", kWatch[kind].name, (long long)int32_t(a[0]),
+            DBG("%s(inventory %lld) -> %lld, %u items; filter: %s", kWatch[kind].name, (long long)int32_t(a[0]),
                 (long long)int32_t(r), pointee(a[2]), hx);
         }
         break;
@@ -342,13 +796,13 @@ void after(int kind, void* ctx) {
         if (rareLine(kind)) {
             char hx[200];
             hexOf(a[1], 64, hx, sizeof(hx));
-            LOG("%s(inventory %lld) -> %lld; request: %s", kWatch[kind].name, (long long)int32_t(a[0]),
+            DBG("%s(inventory %lld) -> %lld; request: %s", kWatch[kind].name, (long long)int32_t(a[0]),
                 (long long)int32_t(r), hx);
         }
         break;
     case kPurchase:
         if (rareLine(kind))
-            LOG("purchase recorded: category 0x%08X, value %lld, p2 0x%llX (shop 0x%08X)", uint32_t(a[0]),
+            DBG("purchase recorded: category 0x%08X, value %lld, p2 0x%llX (shop 0x%08X)", uint32_t(a[0]),
                 (long long)a[1], a[2], g_shop.load());
         break;
     default:
@@ -369,7 +823,6 @@ void* const kDetours[] = {NC_D(0),  NC_D(1),  NC_D(2),  NC_D(3),  NC_D(4),  NC_D
 #undef NC_D
 static_assert(sizeof(kDetours) / sizeof(void*) == kWatchCount, "one detour per watched native");
 
-// ---- the summary, on the script thread ------------------------------------------------------------------------------
 Entry g_copy[kTableSize];
 
 struct Agg {
@@ -397,7 +850,7 @@ void dump() {
     ReleaseSRWLockShared(&g_lock);
 
     const double secs = double(GetTickCount64() - g_captureStart.load()) / 1000.0;
-    LOG("---- capture of shop 0x%08X%s ended after %.0f s: %d distinct calls (%llu not kept), %d answers changed ----",
+    DBG("---- capture of shop 0x%08X%s ended after %.0f s: %d distinct calls (%llu not kept), %d answers changed ----",
         g_shop.load(), g_manual.load() ? " (manual)" : "", secs, used, (unsigned long long)dropped, g_overrides.load());
 
     int distinct[kWatchCount] = {}, nonzero[kWatchCount] = {}, changed[kWatchCount] = {};
@@ -411,12 +864,11 @@ void dump() {
     }
     for (int k = 0; k < kWatchCount; ++k)
         if (distinct[k])
-            LOG("  %-46s calls %-7llu distinct %-5d answered non-zero %-5d changed %d", kWatch[k].name,
+            DBG("  %-46s calls %-7llu distinct %-5d answered non-zero %-5d changed %d", kWatch[k].name,
                 (unsigned long long)calls[k], distinct[k], nonzero[k], changed[k]);
 
-    // Items the shop looked at (its stock, as far as these natives show it).
     static Agg items[4096];
-    int ni = 0;
+    int ni = 0, ours = 0;
     for (const Entry& e : g_copy) {
         if (e.kind == kFillInfo || e.kind == kQuantity || e.kind == kShopCost || e.kind == kComponentItem) {
             const uint32_t item = e.kind == kQuantity ? e.a1 : e.kind == kComponentItem ? e.a2 : e.a0;
@@ -424,11 +876,12 @@ void dump() {
         }
     }
     int owned = 0;
-    for (int i = 0; i < ni; ++i)
+    for (int i = 0; i < ni; ++i) {
         if (items[i].yes) ++owned;
-    LOG("  items the shop asked about (info, quantity, cost or collection): %d, of them owned (quantity > 0): %d", ni, owned);
+        if (findPiece(items[i].key) >= 0) ++ours;
+    }
+    DBG("  items the shop asked about: %d (NPC pieces among them: %d), owned (quantity > 0): %d", ni, ours, owned);
 
-    // Unlock answers.
     for (int k : {int(kUnlocked), int(kVisible)}) {
         static Agg un[4096];
         int nu = 0;
@@ -437,48 +890,35 @@ void dump() {
         int locked = 0;
         for (int i = 0; i < nu; ++i)
             if (!un[i].yes) ++locked;
-        if (nu) LOG("  %s: %d distinct hashes, %d answered no at least once", kWatch[k].name, nu, locked);
+        if (nu) DBG("  %s: %d distinct hashes, %d answered no at least once", kWatch[k].name, nu, locked);
         int shown = 0;
-        for (int i = 0; i < nu && shown < g_cfg.listLimit; ++i)
+        for (int i = 0; i < nu && shown < g_pcfg.listLimit; ++i)
             if (!un[i].yes) {
                 DBG("    %s no: 0x%08X", kWatch[k].name, un[i].key);
                 ++shown;
             }
     }
 
-    // Tag filters: which tags the shop tested and how often items had them.
     static Agg tags[512];
     int nt = 0;
     for (const Entry& e : g_copy)
         if (e.kind == kHasTag) nt = addAgg(tags, nt, 512, e.a1, e.a2, e.ret != 0);
-    if (nt) LOG("  tags tested (tag / tag type: items with it / without it):");
+    if (nt) DBG("  tags tested (tag / tag type: items with it / without it):");
     for (int i = 0; i < nt && i < 80; ++i)
-        LOG("    tag 0x%08X type 0x%08X: %u yes / %u no", tags[i].key, tags[i].key2, tags[i].yes, tags[i].no);
+        DBG("    tag 0x%08X type 0x%08X: %u yes / %u no", tags[i].key, tags[i].key2, tags[i].yes, tags[i].no);
 
-    // Raw distinct calls, for the next step (DebugLog=1).
-    if (vf::debugOn()) {
-        int shown = 0;
-        for (const Entry& e : g_copy) {
-            if (e.kind < 0 || e.kind == kUnlocked || e.kind == kVisible) continue;
-            if (shown++ >= g_cfg.listLimit * 4) {
-                DBG("    ... more not listed (ListLimit)");
-                break;
-            }
-            DBG("    %s(%08X, %08X, %08X) -> %08X x%u%s", kWatch[e.kind].name, e.a0, e.a1, e.a2, e.ret, e.count,
-                e.changed ? " (changed)" : "");
+    int shown = 0;
+    for (const Entry& e : g_copy) {
+        if (e.kind < 0 || e.kind == kUnlocked || e.kind == kVisible) continue;
+        if (shown++ >= g_pcfg.listLimit * 4) {
+            DBG("    ... more not listed (ListLimit)");
+            break;
         }
+        DBG("    %s(%08X, %08X, %08X) -> %08X x%u%s", kWatch[e.kind].name, e.a0, e.a1, e.a2, e.ret, e.count,
+            e.changed ? " (changed)" : "");
     }
-    LOG("---- end of capture ----");
+    DBG("---- end of capture ----");
 }
-
-// ---- fix --------------------------------------------------------------------------------------------------------------
-bool gameHasFocus() {
-    HWND w = GetForegroundWindow();
-    DWORD pid = 0;
-    if (w) GetWindowThreadProcessId(w, &pid);
-    return w && pid == GetCurrentProcessId();
-}
-bool g_keyWas = false;
 
 void logPlayer() {
     vf::Native id;
@@ -493,79 +933,72 @@ void logPlayer() {
         vf::Native n;
         if (n.call(kGetPartnerCharacterHash)) partner = uint32_t(n.ret());
     }
-    int inv = -1;
-    const vf::Entity ped = vf::playerPed();
-    if (ped.valid()) {
-        vf::Native n;
-        n.arg(ped);
-        if (n.call(kInventoryIdFromPed)) inv = n.retInt();
-    }
-    LOG("player %d: character 0x%08X, partner 0x%08X, inventory id %d", player, ch, partner, inv);
+    DBG("player %d: character 0x%08X, partner 0x%08X, inventory id %d", player, ch, partner, g_inventory);
 }
 
-void unhookAll() {
+void probeUnhook() {
     for (int k = 0; k < kWatchCount; ++k) vf::unhook(g_hook[k]);
 }
 
-bool start() {
-    g_cfg = Config{};
+bool probeStart() {
+    g_pcfg = ProbeConfig{};
     char key[32];
     vf::iniString(NC_ID, "CaptureKey", "", key, sizeof(key));
-    g_cfg.captureKey = vf::parseKey(key);
-    g_cfg.unlockInShops = vf::iniBool(NC_ID, "UnlockInShops", false);
-    g_cfg.forceTrueCount = parseHexList("ForceTagsTrue", g_cfg.forceTrue);
-    g_cfg.forceFalseCount = parseHexList("ForceTagsFalse", g_cfg.forceFalse);
-    g_cfg.shopCount = parseHexList("ExperimentShops", g_cfg.shops);
-    g_cfg.listLimit = vf::iniInt(NC_ID, "ListLimit", 300);
-    if (g_cfg.listLimit < 10) g_cfg.listLimit = 10;
+    g_pcfg.captureKey = vf::parseKey(key);
+    g_pcfg.unlockInShops = vf::iniBool(NC_ID, "UnlockInShops", false);
+    g_pcfg.forceTrueCount = parseHexList("ForceTagsTrue", g_pcfg.forceTrue);
+    g_pcfg.forceFalseCount = parseHexList("ForceTagsFalse", g_pcfg.forceFalse);
+    g_pcfg.shopCount = parseHexList("ExperimentShops", g_pcfg.shops);
+    g_pcfg.listLimit = vf::iniInt(NC_ID, "ListLimit", 300);
+    if (g_pcfg.listLimit < 10) g_pcfg.listLimit = 10;
 
-    if (!vf::gameBase()) {
-        LOG("not running: the game isn't build 1.0.2.1");
-        return false;
-    }
     int ok = 0;
     for (int k = 0; k < kWatchCount; ++k) {
         const Watch& w = kWatch[k];
         if (!vf::bytesAre(w.rva, w.expect, w.n)) {
-            LOG("%s handler at +%08llX has other bytes than build 1.0.2.1: not watched", w.name,
+            DBG("probe: %s handler at +%08llX has other bytes than build 1.0.2.1: not watched", w.name,
                 (unsigned long long)w.rva);
             continue;
         }
         g_hook[k] = vf::hook(NC_ID, w.rva, kDetours[k], reinterpret_cast<void**>(&g_orig[k]), w.expect, w.n);
-        if (g_hook[k].id) {
-            ++ok;
-            DBG("watching %s (0x%016llX) at +%08llX", w.name, (unsigned long long)w.native, (unsigned long long)w.rva);
-        }
+        if (g_hook[k].id) ++ok;
     }
     const bool gate = g_hook[kShopEntry].id && g_hook[kShopExit].id;
-    if (!ok || (!gate && !g_cfg.captureKey)) {
-        LOG("not running: %d of %d handlers hooked%s", ok, int(kWatchCount),
-            gate ? "" : ", and without the shop entry/exit hooks a CaptureKey is needed");
-        unhookAll();
+    if (!ok || (!gate && !g_pcfg.captureKey)) {
+        DBG("probe off: %d of %d handlers hooked", ok, int(kWatchCount));
+        probeUnhook();
         return false;
     }
-    g_running.store(true);
-    LOG("probe running: %d of %d native handlers watched; captures %s%s. This build adds no NPC clothing yet.", ok,
-        int(kWatchCount), gate ? "each shop visit" : "only with CaptureKey", g_cfg.captureKey ? " and CaptureKey presses" : "");
-    if (g_cfg.unlockInShops || g_cfg.forceTrueCount || g_cfg.forceFalseCount)
+    g_probeRunning.store(true);
+    DBG("probe running: %d of %d native handlers watched; captures %s", ok, int(kWatchCount),
+        gate ? "each shop visit" : "only with CaptureKey");
+    if (g_pcfg.unlockInShops || g_pcfg.forceTrueCount || g_pcfg.forceFalseCount)
         LOG("EXPERIMENT ON: UnlockInShops=%d, %d tag(s) forced yes, %d forced no, in %s. Keep a save backup.",
-            g_cfg.unlockInShops ? 1 : 0, g_cfg.forceTrueCount, g_cfg.forceFalseCount,
-            g_cfg.shopCount ? "the listed shops" : "every shop the game reports");
-    logPlayer();
+            g_pcfg.unlockInShops ? 1 : 0, g_pcfg.forceTrueCount, g_pcfg.forceFalseCount,
+            g_pcfg.shopCount ? "the listed shops" : "every shop the game reports");
     return true;
 }
 
-void tick(double) {
-    if (g_cfg.captureKey) {
-        const bool down = gameHasFocus() && (GetAsyncKeyState(g_cfg.captureKey) & 0x8000) != 0;
+bool gameHasFocus() {
+    HWND w = GetForegroundWindow();
+    DWORD pid = 0;
+    if (w) GetWindowThreadProcessId(w, &pid);
+    return w && pid == GetCurrentProcessId();
+}
+bool g_keyWas = false;
+
+void probeTick() {
+    if (!g_probeRunning.load()) return;
+    if (g_pcfg.captureKey) {
+        const bool down = gameHasFocus() && (GetAsyncKeyState(g_pcfg.captureKey) & 0x8000) != 0;
         if (down && !g_keyWas) {
             if (g_capturing.load()) {
                 g_capturing.store(false);
                 g_dumpPending.store(true);
-                LOG("capture stopped by key");
+                DBG("capture stopped by key");
             } else {
                 beginCapture(0, true);
-                LOG("capture started by key (experiments stay off in a manual capture)");
+                DBG("capture started by key (experiments stay off in a manual capture)");
             }
         }
         g_keyWas = down;
@@ -576,11 +1009,111 @@ void tick(double) {
     }
 }
 
-void stop() {
-    g_running.store(false);
+void probeStop() {
+    if (!g_probeRunning.exchange(false)) return;
     if (g_capturing.exchange(false)) dump();
-    unhookAll();
-    LOG("stopped: every hook removed");
+    probeUnhook();
+}
+
+// ---- fix ------------------------------------------------------------------------------------------------------------------
+bool g_selling = false;
+
+bool start() {
+    if (!vf::gameBase()) {
+        LOG("not running: the game isn't build 1.0.2.1");
+        return false;
+    }
+    g_cfg = Config{};
+    g_cfg.pricePercent = vf::iniInt(NC_ID, "PricePercent", 100);
+    if (g_cfg.pricePercent < 0) g_cfg.pricePercent = 0;
+    g_cfg.free = vf::iniBool(NC_ID, "Free", false);
+    g_cfg.names = vf::iniBool(NC_ID, "Names", true);
+    g_cfg.men = vf::iniBool(NC_ID, "MensPieces", true);
+    g_cfg.women = vf::iniBool(NC_ID, "WomensPieces", true);
+    g_cfg.perTick = vf::iniInt(NC_ID, "PiecesPerFrame", 24);
+    if (g_cfg.perTick < 1) g_cfg.perTick = 1;
+    if (g_cfg.perTick > 200) g_cfg.perTick = 200;
+    g_cfg.maxPins = vf::iniInt(NC_ID, "MaxKitPins", 32);
+    if (g_cfg.maxPins < 4) g_cfg.maxPins = 4;
+    if (g_cfg.maxPins > kPinCap) g_cfg.maxPins = kPinCap;
+
+    // VISE 0.9.9 brought what this needs: _ITEM_OWN_KIT, the purchase's unlock answer for VISE items, and one UI table
+    // copy per batch instead of per item (0.9.8 copies ~1 MB per item, which thousands of pieces can't afford).
+    const char* need[] = {"VISE::_ITEM_INFO_ADD", "VISE::_ITEM_OWN_KIT", "VISE::_ITEM_SET_ADD_LIKE", "VISE::_STORE_ITEM_ADD",
+                          "VISE::_STORE_ITEM_SHOW", "VISE::_ITEM_INFO_PRELOAD"};
+    const char* missing = nullptr;
+    for (const char* n : need)
+        if (!missing && !viseHas(n)) missing = n;
+    g_selling = missing == nullptr;
+    if (!g_selling)
+        LOG("no NPC clothing: this VISE has no %s (VISE 0.9.9 or newer is needed; update VISE and restart the game)", missing);
+
+    if (g_selling) {
+        g_canPin = vf::bytesAre(kModelRva, kModelCode, sizeof(kModelCode)) && vf::bytesAre(kLookRva, kLookCode, sizeof(kLookCode)) &&
+                   vf::bytesAre(kRequestRva, kRequestCode, sizeof(kRequestCode));
+        g_canRead = vf::bytesAre(kResolveRva, kResolveCode, sizeof(kResolveCode)) && vf::bytesAre(kMetaRva, kMetaCode, sizeof(kMetaCode));
+        if (!g_canPin) LOG("the game's kit routines have other bytes than 1.0.2.1: no kit pins (pieces may show locked)");
+        if (!g_canRead) LOG("the game's ped look routines have other bytes than 1.0.2.1: worn pieces aren't pinned");
+        if (g_canPin && !g_setEntriesHook.id) {
+            if (vf::bytesAre(kSetEntriesRva, kSetEntriesCode, sizeof(kSetEntriesCode)))
+                g_setEntriesHook = vf::hook(NC_ID, kSetEntriesRva, reinterpret_cast<void*>(&setEntriesDetour),
+                                            reinterpret_cast<void**>(&g_origSetEntries), kSetEntriesCode, sizeof(kSetEntriesCode));
+            if (!g_setEntriesHook.id) LOG("couldn't watch the store lists: kits are pinned only for worn pieces");
+        }
+        g_listWatch.store(true);
+        // Pieces taken off sale by an earlier stop() go back on sale; new ones are added.
+        for (int i = 0; i < kPieceCount; ++i) {
+            if (g_state[i] == kSkipped && wanted(kPieces[i])) g_state[i] = kPending;
+            if (g_state[i] == kRefused) continue;
+            g_tries[i] = 0;
+        }
+        g_cursor = 0;
+        g_passes = 0;
+        g_nextPass = 0;
+        g_summaryDone = false;
+        LOG("%s %d NPC pieces to the clothing stores (%s%s%s), %d%% of the default prices%s", g_sessionStarted ? "putting back" : "adding",
+            kPieceCount, g_cfg.men ? "men's" : "", g_cfg.men && g_cfg.women ? " and " : "", g_cfg.women ? "women's" : "",
+            g_cfg.pricePercent, g_cfg.free ? " (free)" : "");
+        g_sessionStarted = true;
+    }
+
+    const bool probe = vf::debugOn() && probeStart();
+    if (!g_selling && !probe) return false;
+    return true;
+}
+
+void tick(double) {
+    if (g_selling) {
+        registerTick();
+        ownedTick();
+        pinTick();
+    }
+    probeTick();
+}
+
+void stop() {
+    probeStop();
+    g_listWatch.store(false);
+    vf::unhook(g_setEntriesHook);
+    g_pinCount = 0;
+    if (g_selling) {
+        // Off sale again (they stay registered for the session, and owned ones stay owned).
+        int hidden = 0;
+        for (int i = 0; i < kPieceCount; ++i) {
+            if (g_state[i] != kOnSale) {
+                if (g_state[i] == kListed || g_state[i] == kAdded) g_state[i] = kAdded;  // not on sale: list again later
+                continue;
+            }
+            vf::Native n;
+            n.arg(uint64_t(kPieces[i].item)).arg(uint64_t(0));
+            if (n.call(kViseStoreShow) && n.retInt() == 1) {
+                g_state[i] = kHidden;
+                ++hidden;
+            }
+        }
+        LOG("stopped: %d NPC pieces taken off sale", hidden);
+    }
+    g_selling = false;
 }
 
 }  // namespace
@@ -589,12 +1122,26 @@ void stop() {
 VF_FIX(NpcClothing) = {
     NC_ID,
     "NPC clothing in shops",
-    "Probe: logs how clothing shops build their stock, the first step to selling NPC and other-lead clothing.",
-    "0.1.0",
+    "Clothing stores also sell clothes that only NPCs wear, on the racks of their kind. Needs VISE 0.9.9 or newer.",
+    "0.2.0",
     true,
+    "; Prices of NPC pieces, in percent of the default price for their kind (tops $35, jeans $65, shoes $85 ...).\r\n"
+    "PricePercent=100\r\n"
+    "; 1: NPC pieces are free.\r\n"
+    "Free=0\r\n"
+    "; 1: NPC pieces show their own names; 0: the name of the store piece they hang next to.\r\n"
+    "Names=1\r\n"
+    "; Which NPC pieces: men's (for Jason) and women's (for Lucia).\r\n"
+    "MensPieces=1\r\n"
+    "WomensPieces=1\r\n"
+    "; How many pieces are added per frame at the start of a session (1-200).\r\n"
+    "PiecesPerFrame=24\r\n"
+    "; How many NPC kits are kept loaded at once for the open rack and the pieces you wear (4-64).\r\n"
+    "MaxKitPins=32\r\n"
+    "; The following only act with DebugLog=1 (shop probe).\r\n"
     "; A key that starts and stops a capture by hand, for shops the game doesn't report (e.g. F7). Empty: none.\r\n"
     "CaptureKey=\r\n"
-    "; How many hashes a list in the log may show (with DebugLog=1).\r\n"
+    "; How many hashes a list in the log may show.\r\n"
     "ListLimit=300\r\n"
     "; EXPERIMENT, untested: while a shop is open, tell the shop every unlock is unlocked and visible. Keep a save backup.\r\n"
     "UnlockInShops=0\r\n"
