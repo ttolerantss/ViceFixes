@@ -50,6 +50,14 @@ constexpr uint64_t kSetPedConfigFlag = 0x40BE3B9CE6EC01B3ull;        // PED::SET
 // ePedScriptConfigFlags ids, read from the game's own enum table (joaat(name) -> value) in 1.0.2.1.
 constexpr int kPcfCanSprintInInterior = 535;          // joaat("PCF_CanSprintInInterior") = 0x3651C2F2
 constexpr int kPcfEnableShopSpeedRestrictions = 507;  // joaat("PCF_EnableShopSpeedRestrictions") = 0x711A97FB
+// For the "held sprint but didn't sprint" report.
+constexpr uint64_t kIsControlPressed = 0x6A8DA5B50C5DE432ull;      // PAD::IS_CONTROL_PRESSED (int, hash) -> bool
+constexpr uint64_t kIsPedSprinting = 0xD3F03E97A81BA832ull;        // PED::IS_PED_SPRINTING (ped) -> bool
+constexpr uint64_t kIsPedRunning = 0xE890D75D3AD79003ull;          // PED::IS_PED_RUNNING (ped) -> bool
+constexpr uint64_t kGetPedDesiredMbr = 0x357AEC127AE82B59ull;      // PED::GET_PED_DESIRED_MOVE_BLEND_RATIO (ped) -> float
+constexpr uint64_t kGetEntitySpeed = 0x5ACC207E04945AEFull;        // ENTITY::GET_ENTITY_SPEED (entity) -> float
+constexpr uint64_t kGetInteriorFromEntity = 0xA89B909E4BE89767ull; // INTERIOR::GET_INTERIOR_FROM_ENTITY (entity) -> int
+constexpr uint64_t kGetPedStamina = 0x76C5574A88A5E358ull;         // PED::_GET_PED_STAMINA (ped) -> float
 
 // ---- game code (RVAs for 1.0.2.1) -----------------------------------------------------------------------------------
 // The SET_PED_MAX_MOVE_BLEND_RATIO handler. ctx+0 points at the script's arguments: two cells of ped handle, then the
@@ -267,6 +275,52 @@ void setBlockTarget(const Entity& ped, bool on) {
     g_block.store(on && ped.valid(), std::memory_order_release);
 }
 
+// Sprint held, moving, but not sprinting for a while: log what the game says, so the real limit can be found.
+float g_noSprint = 0;
+ULONGLONG g_nextReport = 0;
+int g_reports = 0;
+
+float pedFloat(uint64_t id, const Entity& ped) {
+    Native n;
+    n.arg(ped);
+    return n.call(id) ? n.retFloat() : -1.0f;
+}
+bool pedBool(uint64_t id, const Entity& ped) {
+    Native n;
+    n.arg(ped);
+    return n.call(id) && n.retBool();
+}
+
+void watchSprint(const Entity& ped, double dt) {
+    if (g_reports >= 40) return;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    const bool front = pid == GetCurrentProcessId();
+    Native c;
+    c.arg(0).arg(kInputSprint);
+    const bool ctl = c.call(kIsControlPressed) && c.retBool();
+    const bool held = ctl || (front && (GetAsyncKeyState(VK_SHIFT) & 0x8000));
+    const float speed = pedFloat(kGetEntitySpeed, ped);
+    if (!held || speed < 0.5f || pedBool(kIsPedSprinting, ped)) {
+        g_noSprint = 0;
+        return;
+    }
+    g_noSprint += float(dt);
+    const ULONGLONG now = GetTickCount64();
+    if (g_noSprint < 1.5f || now < g_nextReport) return;
+    g_nextReport = now + 10000;
+    ++g_reports;
+    Native in;
+    in.arg(ped);
+    const int interior = in.call(kGetInteriorFromEntity) ? in.retInt() : -1;
+    LOG("sprint held %.1f s but not sprinting: speed %.2f m/s, running %d, desired move ratio %.2f, sprint control %d, "
+        "interior %d, CanSprintInInterior %d, EnableShopSpeedRestrictions %d, stamina %.1f, mission %d, scripts capping "
+        "the player since last report %u",
+        g_noSprint, speed, pedBool(kIsPedRunning, ped) ? 1 : 0, pedFloat(kGetPedDesiredMbr, ped), ctl ? 1 : 0, interior,
+        getFlag(ped, kPcfCanSprintInInterior, false) ? 1 : 0, getFlag(ped, kPcfEnableShopSpeedRestrictions, false) ? 1 : 0,
+        pedFloat(kGetPedStamina, ped), missionState(), g_blocked.load());
+}
+
 // ---- the fix --------------------------------------------------------------------------------------------------------
 bool start() {
     loadConfig();
@@ -275,6 +329,8 @@ bool start() {
     g_lastMission = -1;
     g_lastActive = false;
     g_saved = SavedFlags{};
+    g_noSprint = 0;
+    g_reports = 0;
     g_blocked.store(0);
     g_seen.store(0);
     setBlockTarget({}, false);
@@ -302,7 +358,7 @@ bool start() {
     return true;
 }
 
-void tick(double) {
+void tick(double dt) {
     const Entity ped = vf::playerPed();
     if (!ped.valid()) {
         setBlockTarget({}, false);
@@ -349,6 +405,8 @@ void tick(double) {
     if (g_cfg.clearMoveRate) clearMoveRate(ped);
     if (g_cfg.enableSprintButton && playerInControl() && !menuOpen()) enableSprintButton();
 
+    watchSprint(ped, (dt > 0 && dt < 1.0) ? dt : 0.0);
+
     if (vf::debugOn()) {
         static ULONGLONG next = 0;
         const ULONGLONG now = GetTickCount64();
@@ -380,7 +438,7 @@ VF_FIX(NoForcedWalk) = {
     NFW_ID,
     "No Forced Walk",
     "Run and sprint in hotels, shops, apartments, clubs and restricted areas, like outside.",
-    "0.1.0",
+    "0.1.1",
     true,
     "; Let the player sprint inside interiors (the game's PCF_CanSprintInInterior flag). Applies in missions too.\r\n"
     "SprintIndoors=1\r\n"

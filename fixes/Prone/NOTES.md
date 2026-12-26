@@ -4,7 +4,13 @@ Hold crouch to lie down. Crawl with the normal movement controls. Press crouch t
 stand up. Everything you see (the get-down and get-up animations, crawling, fast crawling) is the game's own prone
 stance. The fix only asks for that stance and handles the buttons.
 
-Version 0.1.0. Not tested in game yet.
+Version 0.1.1.
+
+**First in-game test (0.1.0):** `IS_CONTROL_PRESSED(0, INPUT_DUCK)` read "down" for only 40–55 ms however long crouch
+was held, so the 0.35 s hold was never reached. The game's crouch toggles a moment later (0.3–0.8 s), which suggests
+the action is a tap. 0.1.1 also reads the keys directly (`CrouchKey=Ctrl`, `JumpKey=Space`, matching VODKA's
+`bindings.ini`: `LS = Ctrl`, `X = Space`) and L3 / X on an XInput controller (`PadButtons=1`), only while the game
+window is in front. The log line `crouch down (control C, key/pad K)` shows which source saw the press.
 
 ## How it works
 

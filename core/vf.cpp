@@ -244,7 +244,9 @@ int parseKey(const char* s) {
     static const Named kNamed[] = {{"NumpadPlus", VK_ADD},   {"NumpadMinus", VK_SUBTRACT}, {"NumpadStar", VK_MULTIPLY},
                                    {"NumpadSlash", VK_DIVIDE}, {"NumpadDot", VK_DECIMAL}, {"Insert", VK_INSERT},
                                    {"Delete", VK_DELETE},    {"Home", VK_HOME},         {"End", VK_END},
-                                   {"PageUp", VK_PRIOR},     {"PageDown", VK_NEXT},     {"Space", VK_SPACE}};
+                                   {"PageUp", VK_PRIOR},     {"PageDown", VK_NEXT},     {"Space", VK_SPACE},
+                                   {"Ctrl", VK_CONTROL},     {"Shift", VK_SHIFT},       {"Alt", VK_MENU},
+                                   {"CapsLock", VK_CAPITAL}, {"Tab", VK_TAB}};
     for (const Named& k : kNamed)
         if (!_stricmp(s, k.name)) return k.vk;
     return 0;

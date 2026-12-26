@@ -127,3 +127,11 @@ Unknown:
 | VISE source: `sprint\|MOVE_BLEND\|mission_flag` (vise-menu Sprint Indoors, natives.hpp, CHANGELOG mission_flag_get, ui_kit_game.luau) | ~20 |
 | PortWatch /api/lab/mods, `walk\|sprint\|interior` (listed projects excluded) | 62; relevant: Sprint Indoors & Hotel Fast Travel (MIT), Open All Interiors (GPL-3.0, not opened) |
 | Derksniff/gta6-sprint-indoors-hotel-fast-travel (MIT): README credits (ViceHook, VISE, GameplayFixesV, so not a copy of a listed project), sprint.inl, flags.inl | 2 files read |
+
+## First in-game test (0.1.0)
+
+The flags were set and stayed set (the game put `PCF_CanSprintInInterior` back to 0 about a dozen times in 45 minutes,
+and the fix set it again each time), and scripts called `SET_PED_MAX_MOVE_BLEND_RATIO` only once. Sprinting indoors
+still didn't work, so the indoor limit is something else. 0.1.1 adds a report: when sprint (the control or Shift) is held
+for 1.5 s while moving and `IS_PED_SPRINTING` stays false, it logs speed, running, the desired move blend ratio, the
+interior, both flags, stamina and the mission flag (at most once every 10 s, 40 times a session).

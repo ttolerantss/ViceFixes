@@ -78,6 +78,9 @@ struct Config {
     uint32_t jumpCtl = 0xD9D0E1C0u;    // INPUT_JUMP
     uint32_t aimCtl = 0xF84FA74Fu;     // INPUT_AIM
     uint32_t attackCtl = 0x07CE1E61u;  // INPUT_ATTACK
+    int crouchKey = VK_CONTROL;        // keyboard key read directly (VODKA's bindings.ini: LS = Ctrl)
+    int jumpKey = VK_SPACE;            // (X = Space)
+    bool padButtons = true;            // also read L3 / X on an XInput controller
     bool trace = false;
 };
 Config g_cfg;
@@ -120,6 +123,11 @@ void loadConfig() {
     c.jumpCtl = iniHash("JumpControl", c.jumpCtl);
     c.aimCtl = iniHash("AimControl", c.aimCtl);
     c.attackCtl = iniHash("AttackControl", c.attackCtl);
+    vf::iniString(PRONE_ID, "CrouchKey", "Ctrl", key, sizeof(key));
+    c.crouchKey = vf::parseKey(key);
+    vf::iniString(PRONE_ID, "JumpKey", "Space", key, sizeof(key));
+    c.jumpKey = vf::parseKey(key);
+    c.padButtons = vf::iniBool(PRONE_ID, "PadButtons", c.padButtons);
     c.trace = vf::iniBool(PRONE_ID, "Trace", c.trace);
     g_cfg = c;
 }
@@ -161,6 +169,57 @@ bool pressed(uint32_t action) {
     vf::Native n;
     n.arg(g_cfg.group).arg(unsigned(action));
     return n.call(kIsControlPressed) && n.retBool();
+}
+
+// ---- raw input --------------------------------------------------------------------------------------------------------
+// In game, IS_CONTROL_PRESSED(INPUT_DUCK) reads "down" for only ~50 ms however long crouch is held (the game's
+// crouch action is a tap), so a hold can't be timed from it. The keys and pad buttons are read directly as well.
+bool gameInFront() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
+
+bool keyDown(int vk) { return vk && (GetAsyncKeyState(vk) & 0x8000) != 0; }
+
+struct PadState {
+    DWORD packet;
+    WORD buttons;
+    BYTE lt, rt;
+    SHORT lx, ly, rx, ry;
+};
+using XInputGetStateFn = DWORD(WINAPI*)(DWORD, PadState*);
+XInputGetStateFn g_xinput = nullptr;
+bool g_xinputTried = false;
+int g_padSlot = -1;     // last slot a pad answered on
+ULONGLONG g_padRetry = 0;
+constexpr WORD kPadL3 = 0x0040, kPadX = 0x4000;
+
+WORD padButtons() {
+    if (!g_cfg.padButtons) return 0;
+    if (!g_xinputTried) {
+        g_xinputTried = true;
+        HMODULE m = LoadLibraryW(L"xinput1_4.dll");
+        if (!m) m = LoadLibraryW(L"xinput9_1_0.dll");
+        if (m) g_xinput = reinterpret_cast<XInputGetStateFn>(GetProcAddress(m, "XInputGetState"));
+        TRACE("controller reading %s", g_xinput ? "ready (XInput)" : "unavailable");
+    }
+    if (!g_xinput) return 0;
+    PadState s{};
+    if (g_padSlot >= 0 && g_xinput(DWORD(g_padSlot), &s) == ERROR_SUCCESS) return s.buttons;
+    // Polling empty slots is slow, so look for a pad at most once a second.
+    const ULONGLONG now = GetTickCount64();
+    if (now < g_padRetry) return 0;
+    g_padRetry = now + 1000;
+    for (DWORD i = 0; i < 4; ++i) {
+        if (g_xinput(i, &s) == ERROR_SUCCESS) {
+            if (int(i) != g_padSlot) TRACE("controller found in slot %lu", i);
+            g_padSlot = int(i);
+            return s.buttons;
+        }
+    }
+    g_padSlot = -1;
+    return 0;
 }
 
 void disable(uint32_t action) {
@@ -359,11 +418,19 @@ void tickBody(double dtIn) {
     }
 
     // Controls: read first, then disable what we swallow this frame.
-    const bool duck = pressed(g_cfg.crouchCtl);
-    const bool jump = pressed(g_cfg.jumpCtl);
-    const bool key = g_cfg.toggleKey && (GetAsyncKeyState(g_cfg.toggleKey) & 0x8000) != 0;
+    const bool duckCtl = pressed(g_cfg.crouchCtl);
+    const bool jumpCtl = pressed(g_cfg.jumpCtl);
+    const bool front = gameInFront();
+    const WORD pad = front ? padButtons() : 0;
+    const bool duckRaw = front && (keyDown(g_cfg.crouchKey) || (pad & kPadL3));
+    const bool jumpRaw = front && (keyDown(g_cfg.jumpKey) || (pad & kPadX));
+    const bool duck = duckCtl || duckRaw;
+    const bool jump = jumpCtl || jumpRaw;
+    const bool key = front && keyDown(g_cfg.toggleKey);
     const bool keyEdge = key && !g_st.prevKey;
-    if (duck != g_st.prevDuck) TRACE("crouch control %s%s", duck ? "down" : "up", g_st.swallowDuck ? " (swallowed)" : "");
+    if (duck != g_st.prevDuck)
+        TRACE("crouch %s (control %d, key/pad %d)%s", duck ? "down" : "up", duckCtl ? 1 : 0, duckRaw ? 1 : 0,
+              g_st.swallowDuck ? " (swallowed)" : "");
     swallowStep(duck, g_st.swallowDuck, g_st.duckUpFrames, g_st.duckGuard, g_cfg.crouchCtl, dt);
     swallowStep(jump, g_st.swallowJump, g_st.jumpUpFrames, g_st.jumpGuard, g_cfg.jumpCtl, dt);
     const bool duckEdge = duck && !g_st.prevDuck && !g_st.swallowDuck && g_st.duckGuard <= 0;
@@ -577,7 +644,7 @@ VF_FIX(Prone) = {
     PRONE_ID,
     "Prone",
     "Hold crouch to lie down and crawl, with the game's own prone stance and animations.",
-    "0.1.0",
+    "0.1.1",
     true,
     "; Hold the crouch control to go prone. Crouch while prone gets you back to a crouch, jump stands you up.\r\n"
     "; While this is on, holding crouch no longer starts the game's rest.\r\n"
@@ -612,6 +679,12 @@ VF_FIX(Prone) = {
     "JumpControl=D9D0E1C0\r\n"
     "AimControl=F84FA74F\r\n"
     "AttackControl=07CE1E61\r\n"
+    "; Keys read directly, because the game's crouch control only reads \"down\" for a moment however long it's\r\n"
+    "; held. Match VODKA's bindings.ini (LS = Ctrl, X = Space). Empty = don't read a key.\r\n"
+    "CrouchKey=Ctrl\r\n"
+    "JumpKey=Space\r\n"
+    "; 1 = also read L3 (crouch) and X (jump) on an Xbox-style controller.\r\n"
+    "PadButtons=1\r\n"
     "; Control group the actions are read from (0 = player).\r\n"
     "ControlGroup=0\r\n"
     "; 1 = write every step to the log (same as DebugLog=1, for this fix only).\r\n"
