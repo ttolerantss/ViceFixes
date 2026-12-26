@@ -49,6 +49,8 @@ struct Slot {
     State state = State::Off;         // script thread only
     HANDLE claim = nullptr;           // our hold on this fix in this process (see claim())
     vise_menu_ext_handle_t toggle = 0;
+    double slowestMs = 0;
+    ULONGLONG lastSlowLog = 0;
     uint32_t settingsRow = 0;          // its switch in the game's Settings screen, 0 none
 };
 
@@ -254,6 +256,19 @@ void stopFix(Slot& s) {
     vf::log(s.fix->id, "stopped");
 }
 
+// A fix whose tick takes more than 4 ms is named in the log (at most once every 10 s per fix): the game waits for it.
+void reportSlow(Slot& s, long long ticks) {
+    static LARGE_INTEGER freq{};
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    const double ms = 1000.0 * double(ticks) / double(freq.QuadPart);
+    if (ms > s.slowestMs) s.slowestMs = ms;
+    if (ms < 4.0) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now - s.lastSlowLog < 10000) return;
+    s.lastSlowLog = now;
+    vf::log(nullptr, "slow: %s took %.1f ms in one frame (slowest so far %.1f ms)", s.fix->id, ms, s.slowestMs);
+}
+
 void VISE_CALL onTick(void*, double dt) {
     attachMenu(dt);
     attachSettings(dt);
@@ -274,7 +289,13 @@ void VISE_CALL onTick(void*, double dt) {
         } else if (!want && s.state == State::Running) {
             stopFix(s);
         }
-        if (s.state == State::Running && s.fix->tick) s.fix->tick(dt);
+        if (s.state == State::Running && s.fix->tick) {
+            LARGE_INTEGER t0, t1;
+            QueryPerformanceCounter(&t0);
+            s.fix->tick(dt);
+            QueryPerformanceCounter(&t1);
+            reportSlow(s, t1.QuadPart - t0.QuadPart);
+        }
     }
 }
 

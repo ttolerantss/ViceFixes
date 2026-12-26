@@ -33,17 +33,38 @@ bool copyBytes(const void* from, void* to, size_t n) {
 // ---- log -----------------------------------------------------------------------------------------------------------
 SRWLOCK g_logLock = SRWLOCK_INIT;
 
+// Lines go into a 64 KB buffer; a thread of ours writes it to disk every half second, so the game's thread never
+// waits on the disk. A crash can lose the last half second.
+DWORD WINAPI flushLog(void*);
+
 FILE* logFile() {
     static FILE* f = nullptr;
     static bool tried = false;
     if (!tried) {
         tried = true;
         if (g_logPath[0]) f = _wfopen(g_logPath, L"w");
+        if (f) {
+            setvbuf(f, nullptr, _IOFBF, 64 * 1024);
+            HMODULE self = nullptr;  // the thread runs this module's code: keep it loaded
+            GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&flushLog), &self);
+            if (HANDLE t = CreateThread(nullptr, 0, &flushLog, nullptr, 0, nullptr)) CloseHandle(t);
+        }
     }
     return f;
 }
 
-void vlog(const char* tag, const char* fmt, va_list ap) {
+DWORD WINAPI flushLog(void*) {
+    for (;;) {
+        Sleep(500);
+        AcquireSRWLockExclusive(&g_logLock);
+        if (FILE* f = logFile()) fflush(f);
+        ReleaseSRWLockExclusive(&g_logLock);
+    }
+}
+
+// mirror: also to the VISE log (normal lines only: debug lines would flood it)
+void vlog(const char* tag, const char* fmt, va_list ap, bool mirror) {
     char buf[900];
     int n = vsnprintf(buf, sizeof(buf), fmt, ap);
     if (n < 0) return;
@@ -51,13 +72,12 @@ void vlog(const char* tag, const char* fmt, va_list ap) {
     const int m = snprintf(line, sizeof(line), "[%s] %s", tag ? tag : g_pluginName, buf);
     if (m < 0) return;
     const size_t len = size_t(m) < sizeof(line) ? size_t(m) : sizeof(line) - 1;
+    if (mirror && g_host && g_host->log) g_host->log(g_host->ctx, VISE_LOG_INFO, vise_str_view_t{line, len});
     AcquireSRWLockExclusive(&g_logLock);
-    if (g_host && g_host->log) g_host->log(g_host->ctx, VISE_LOG_INFO, vise_str_view_t{line, len});
     if (FILE* f = logFile()) {
         SYSTEMTIME t;
         GetLocalTime(&t);
         fprintf(f, "%02d:%02d:%02d.%03d %s\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, line);
-        fflush(f);
     }
     ReleaseSRWLockExclusive(&g_logLock);
 }
@@ -131,14 +151,14 @@ void log(const char* tag, const char* fmt, ...) {
     if (!g_log) return;
     va_list ap;
     va_start(ap, fmt);
-    vlog(tag, fmt, ap);
+    vlog(tag, fmt, ap, true);
     va_end(ap);
 }
 void debug(const char* tag, const char* fmt, ...) {
     if (!g_debug) return;
     va_list ap;
     va_start(ap, fmt);
-    vlog(tag, fmt, ap);
+    vlog(tag, fmt, ap, false);
     va_end(ap);
 }
 bool debugOn() { return g_debug; }
