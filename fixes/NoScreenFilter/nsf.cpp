@@ -1,19 +1,21 @@
 // No Screen Filter: takes the game's screen filters off.
 //
-// Each frame the game works out a set of timecycle values (one float per value: the vignette's strength, the screen
-// gradient's colours, the colour temperature, film grain and so on) from the weather and then from its timecycle
-// modifiers. VISE 0.4.0 and newer can hold any of those values at a mod's own number after the game's modifiers have
-// been applied (VISE::_SET_TIMECYCLE_VAR_OVERRIDE), give it back (VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE) and read what
-// the game wanted (VISE::_GET_TIMECYCLE_VAR). This fix uses only those three natives: no patches and no hooks of its
-// own.
+// The vignette, the screen gradient, the warm color temperature, film grain, lens effects and heat haze are all
+// timecycle values: one float each, worked out every frame from the weather and then from the game's timecycle
+// modifiers. VISE (0.4.0 and newer, with the 1.0.2.1 profile's timecycle hook) writes any value a mod holds into that
+// frame after the modifiers have run, and keeps writing it until the mod clears it. This fix uses only VISE's three
+// timecycle natives; it has no patches or hooks of its own.
 //
-// Every script frame, for each value of each effect the ini asks to remove, the fix reads the game's value and holds it
-// at the value's neutral number (or, for a fraction, at that fraction of the way from neutral to the game's value). A
-// value is only held while the game's value differs from neutral, and is given back after it has been neutral for a
-// few seconds, so the fix takes as few of VISE's 64 shared override slots as it can.
+// For every effect the ini switches off, the fix holds each of its values for as long as it runs:
+//   - off (1/true): at the value's neutral number;
+//   - part strength (a number between 0 and 1): neutral + strength * (the game's value - neutral), recomputed ten times
+//     a second from the game's own value (VISE reports the game's value even while the override is held).
+// Every value is set again every 2 s, in case something else cleared it. A compare key gives everything back until it
+// is pressed again.
 #include <windows.h>
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -21,7 +23,7 @@
 
 #include "vf.h"
 
-// The compare key reads the keyboard and the foreground window (build.bat links no user32 itself).
+// The compare key reads the keyboard and the foreground window.
 #pragma comment(lib, "user32.lib")
 
 #define NSF_ID "NoScreenFilter"
@@ -31,13 +33,16 @@
 namespace nsf {
 namespace {
 
-// VISE's own natives (core/include/vise/timecycle_vars.hpp in VISE; registered when the game's profile has
-// hooks.timecycle_vars, which profiles/1.0.2.1.json does).
+// VISE's timecycle natives (core/include/vise/timecycle_vars.hpp in VISE).
 constexpr uint64_t kSetVar = 0x5649534554435631ull;    // VISE::_SET_TIMECYCLE_VAR_OVERRIDE (u32 hash, f32) -> bool
 constexpr uint64_t kClearVar = 0x5649534554435630ull;  // VISE::_CLEAR_TIMECYCLE_VAR_OVERRIDE (u32 hash) -> bool
-constexpr uint64_t kGetVar = 0x5649534554435647ull;    // VISE::_GET_TIMECYCLE_VAR (u32 hash) -> f32 (NaN: no such value)
+constexpr uint64_t kGetVar = 0x5649534554435647ull;    // VISE::_GET_TIMECYCLE_VAR (u32 hash) -> f32 (NaN: unknown)
 
-// The game's hash of a name (lower-cased one-at-a-time), as the timecycle name table and VISE use it.
+constexpr ULONGLONG kReassertMs = 2000;   // every held value is set again this often
+constexpr ULONGLONG kFollowMs = 100;      // part-strength values follow the game's value this often
+constexpr ULONGLONG kGameReportMs = 300000;  // the game's own values go to the log this often
+
+// The game's name hash (one-at-a-time over the lower-cased name), as its timecycle name table and VISE use it.
 constexpr uint32_t joaat(const char* s) {
     uint32_t h = 0;
     for (; *s; ++s) {
@@ -56,338 +61,314 @@ constexpr uint32_t joaat(const char* s) {
 static_assert(joaat("postfx_vignette_intensity") == 0xC51C8494u, "joaat");
 static_assert(joaat("hh_ly1_maxIntensity") == 0x1B08B712u, "joaat");
 
-enum Effect { kVignette, kColour, kGrain, kLens, kHaze, kEffectCount };
-
-struct EffectInfo {
-    const char* key;    // its ini key
-    const char* label;  // for the log
-    bool removeByDefault;
-};
-constexpr EffectInfo kEffects[kEffectCount] = {
-    {"Vignette", "vignette", true},
-    {"ColourFilter", "colour filter", true},
-    {"FilmGrain", "film grain", false},
-    {"LensEffects", "lens effects", false},
-    {"HeatHaze", "heat haze", false},
-};
-
-struct Var {
+struct TcValue {
     const char* name;  // as the game's timecycle files spell it
-    float neutral;     // the value at which it changes nothing
-    Effect effect;
+    float off;         // the number at which it adds nothing
 };
-// Neutral values: the screen gradient's colours and multipliers are 1 (a multiply that changes nothing, and the game's
-// own default in its name table); everything else here is a strength or an offset whose neutral, and default, is 0.
-constexpr Var kVars[] = {
-    // Vignette: the vignette itself and the screen gradient (the darker top and edges).
-    {"postfx_vignette_intensity", 0.f, kVignette},
-    {"postfx_vignette_bloom_intensity", 0.f, kVignette},
-    {"postfx_grad_top_col_r", 1.f, kVignette},
-    {"postfx_grad_top_col_g", 1.f, kVignette},
-    {"postfx_grad_top_col_b", 1.f, kVignette},
-    {"postfx_grad_top_col_mult", 1.f, kVignette},
-    {"postfx_grad_middle_col_r", 1.f, kVignette},
-    {"postfx_grad_middle_col_g", 1.f, kVignette},
-    {"postfx_grad_middle_col_b", 1.f, kVignette},
-    {"postfx_grad_middle_col_mult", 1.f, kVignette},
-    {"postfx_grad_bottom_col_r", 1.f, kVignette},
-    {"postfx_grad_bottom_col_g", 1.f, kVignette},
-    {"postfx_grad_bottom_col_b", 1.f, kVignette},
-    {"postfx_grad_bottom_col_mult", 1.f, kVignette},
-    {"postfx_grad_left_col_r", 1.f, kVignette},
-    {"postfx_grad_left_col_g", 1.f, kVignette},
-    {"postfx_grad_left_col_b", 1.f, kVignette},
-    {"postfx_grad_left_col_mult", 1.f, kVignette},
-    {"postfx_grad_right_col_r", 1.f, kVignette},
-    {"postfx_grad_right_col_g", 1.f, kVignette},
-    {"postfx_grad_right_col_b", 1.f, kVignette},
-    {"postfx_grad_right_col_mult", 1.f, kVignette},
-    {"postfx_grad_center_col_r", 1.f, kVignette},
-    {"postfx_grad_center_col_g", 1.f, kVignette},
-    {"postfx_grad_center_col_b", 1.f, kVignette},
-    {"postfx_grad_center_col_mult", 1.f, kVignette},
-    {"postfx_grad_top_dynamic_mult", 0.f, kVignette},
-    {"postfx_grad_middle_dynamic_mult", 0.f, kVignette},
-    {"postfx_grad_bot_dynamic_mult", 0.f, kVignette},
-    {"postfx_grad_left_dynamic_mult", 0.f, kVignette},
-    {"postfx_grad_right_dynamic_mult", 0.f, kVignette},
-    {"postfx_grad_center_dynamic_mult", 0.f, kVignette},
-    {"postfx_grad_color_min", 0.f, kVignette},
-    // Colour filter: the warm colour temperature and its tint.
-    {"color_temperature_target", 0.f, kColour},
-    {"color_temperature_tint", 0.f, kColour},
-    // Film grain.
-    {"postfx_noise", 0.f, kGrain},
-    // Lens: chromatic aberration and lens distortion.
-    {"chrom_aberration_coeff", 0.f, kLens},
-    {"chrom_aberration_coeff2", 0.f, kLens},
-    {"lens_dist_coeff", 0.f, kLens},
-    {"lens_dist_cube_coeff", 0.f, kLens},
-    // Heat haze: the strength range of its four layers.
-    {"hh_ly1_minIntensity", 0.f, kHaze},
-    {"hh_ly1_maxIntensity", 0.f, kHaze},
-    {"hh_ly2_minIntensity", 0.f, kHaze},
-    {"hh_ly2_maxIntensity", 0.f, kHaze},
-    {"hh_ly3_minIntensity", 0.f, kHaze},
-    {"hh_ly3_maxIntensity", 0.f, kHaze},
-    {"hh_ly4_minIntensity", 0.f, kHaze},
-    {"hh_ly4_maxIntensity", 0.f, kHaze},
+
+// Vignette: the vignette itself and the screen gradient (a color multiplier per band, 1 = none, plus the dynamic
+// darkening of the bands and edges that the game's effects switch on, 0 = none, and the switch for that heuristic).
+constexpr TcValue kVignetteValues[] = {
+    {"postfx_vignette_intensity", 0.f},
+    {"postfx_grad_top_col_mult", 1.f},
+    {"postfx_grad_middle_col_mult", 1.f},
+    {"postfx_grad_bottom_col_mult", 1.f},
+    {"postfx_grad_top_dynamic_mult", 0.f},
+    {"postfx_grad_middle_dynamic_mult", 0.f},
+    {"postfx_grad_bot_dynamic_mult", 0.f},
+    {"postfx_grad_left_dynamic_mult", 0.f},
+    {"postfx_grad_center_dynamic_mult", 0.f},
+    {"postfx_grad_right_dynamic_mult", 0.f},
+    {"postfx_grad_dynamic_contrast_heuristic_enable", 0.f},
 };
-constexpr int kVarCount = int(sizeof(kVars) / sizeof(kVars[0]));
+// Color filter: the warm color temperature offset and its tint.
+constexpr TcValue kColorValues[] = {
+    {"color_temperature_target", 0.f},
+    {"color_temperature_tint", 0.f},
+};
+constexpr TcValue kGrainValues[] = {
+    {"postfx_noise", 0.f},
+};
+// Lens: chromatic aberration and lens distortion.
+constexpr TcValue kLensValues[] = {
+    {"chrom_aberration_coeff", 0.f},
+    {"chrom_aberration_coeff2", 0.f},
+    {"lens_dist_coeff", 0.f},
+    {"lens_dist_cube_coeff", 0.f},
+};
+// Heat haze: the least and most strength of each of its four layers.
+constexpr TcValue kHazeValues[] = {
+    {"hh_ly1_minIntensity", 0.f}, {"hh_ly1_maxIntensity", 0.f}, {"hh_ly2_minIntensity", 0.f},
+    {"hh_ly2_maxIntensity", 0.f}, {"hh_ly3_minIntensity", 0.f}, {"hh_ly3_maxIntensity", 0.f},
+    {"hh_ly4_minIntensity", 0.f}, {"hh_ly4_maxIntensity", 0.f},
+};
 
-constexpr float kSame = 1e-4f;           // closer than this to neutral counts as neutral
-constexpr ULONGLONG kReleaseAfterMs = 3000;  // a neutral value is given back after this long
+struct Effect {
+    const char* key;    // ini key
+    const char* oldKey; // the key's spelling in 0.1.0 inis, read when the new one is missing (or nullptr)
+    const char* label;  // for the log
+    bool offByDefault;
+    const TcValue* values;
+    int count;
+};
+#define NSF_EFFECT(key, old, label, def, arr) {key, old, label, def, arr, int(sizeof(arr) / sizeof(arr[0]))}
+constexpr Effect kEffects[] = {
+    NSF_EFFECT("Vignette", nullptr, "vignette", true, kVignetteValues),
+    NSF_EFFECT("ColorFilter", "ColourFilter", "color filter", true, kColorValues),
+    NSF_EFFECT("FilmGrain", nullptr, "film grain", false, kGrainValues),
+    NSF_EFFECT("LensEffects", nullptr, "lens effects", false, kLensValues),
+    NSF_EFFECT("HeatHaze", nullptr, "heat haze", false, kHazeValues),
+};
+#undef NSF_EFFECT
+constexpr int kEffectCount = int(sizeof(kEffects) / sizeof(kEffects[0]));
+constexpr int kMaxSlots = 32;  // every value of every effect (26) fits
 
-struct VarState {
+struct Slot {
+    const TcValue* value = nullptr;
+    int effect = 0;
+    float strength = 0.f;  // how much of the game's value stays: 0 = the off number
     uint32_t hash = 0;
-    bool held = false;        // VISE holds it for us
-    bool missing = false;     // the game has no such value: left alone
-    bool warnedFull = false;  // logged that VISE had no free slot for it
-    float sent = 0.f;         // what we asked VISE to hold
-    float game = NAN;         // the game's own value, last frame
-    ULONGLONG neutralSince = 0;
+    bool held = false;
+    bool absent = false;  // the game has no such value
+    float game = NAN;     // the game's own value, last read
 };
 
-float g_keep[kEffectCount] = {};  // how much of the game's effect stays: 1 = all (left alone), 0 = none
-VarState g_vars[kVarCount];
+Slot g_slots[kMaxSlots];
+int g_slotCount = 0;
+float g_strength[kEffectCount] = {};  // 1 = left to the game
+bool g_anyPartial = false;
 int g_compareKey = 0;
-bool g_compareWasDown = false;
-bool g_showingGame = false;  // the compare key shows the game's own filters
-bool g_broken = false;       // VISE refused a timecycle native mid-game: nothing more is done
-ULONGLONG g_startedAt = 0;
-bool g_reported = false;
-ULONGLONG g_nextDebug = 0;
+char g_compareName[32] = "";
+bool g_compareDown = false;
+bool g_comparing = false;
+bool g_dead = false;  // VISE refused a timecycle native: nothing more is done
+bool g_firstReportDone = false;
+ULONGLONG g_lastSet = 0, g_lastFollow = 0, g_lastGameReport = 0;
 
-bool affects(Effect e) { return g_keep[e] < 1.f; }
-
-// The ini value of one effect: 1/true removes it (keep 0), 0/false keeps it (keep 1), a number between keeps that much.
-float readKeep(const EffectInfo& e) {
+// An effect's ini value: 1/true = off (strength 0), 0/false = the game's (strength 1), between = that share kept.
+// (The ini counts how much to take away; the strength is how much stays.)
+float strengthFromIni(const Effect& e) {
     char text[32];
-    vf::iniString(NSF_ID, e.key, e.removeByDefault ? "1" : "0", text, sizeof(text));
+    char def[32];
+    strcpy(def, e.offByDefault ? "1" : "0");
+    if (e.oldKey) vf::iniString(NSF_ID, e.oldKey, def, def, sizeof(def));
+    vf::iniString(NSF_ID, e.key, def, text, sizeof(text));
     if (!_stricmp(text, "true") || !_stricmp(text, "yes") || !_stricmp(text, "on")) return 0.f;
     if (!_stricmp(text, "false") || !_stricmp(text, "no") || !_stricmp(text, "off")) return 1.f;
     char* end = nullptr;
     const double v = strtod(text, &end);
     if (end == text || !std::isfinite(v)) {
-        LOG("%s=%s is not 1, 0 or a number between them; using %s", e.key, text, e.removeByDefault ? "1" : "0");
-        return e.removeByDefault ? 0.f : 1.f;
+        LOG("%s=%s should be 1, 0 or a number between; using %s", e.key, text, def);
+        return e.offByDefault ? 0.f : 1.f;
     }
     if (v >= 1.0) return 0.f;
     if (v <= 0.0) return 1.f;
-    return float(v);
+    return float(1.0 - v);
 }
 
-bool gameHasFocus() {
+bool menuOpen() {
+    const vise_host_api_v1* h = vf::host();
+    if (!h || h->size < offsetof(vise_host_api_v1, is_menu_open) + sizeof(h->is_menu_open) || !h->is_menu_open)
+        return false;
+    int32_t open = 0;
+    return h->is_menu_open(h->ctx, &open) == VISE_OK && open != 0;
+}
+
+bool compareKeyDown() {
+    if (!g_compareKey) return false;
     HWND w = GetForegroundWindow();
     if (!w) return false;
     DWORD pid = 0;
     GetWindowThreadProcessId(w, &pid);
-    return pid == GetCurrentProcessId();
+    if (pid != GetCurrentProcessId()) return false;
+    return (GetAsyncKeyState(g_compareKey) & 0x8000) != 0;
 }
 
-bool keyDown() { return g_compareKey && gameHasFocus() && (GetAsyncKeyState(g_compareKey) & 0x8000) != 0; }
+void dropAll();
 
-int releaseAll();
-
-// A VISE timecycle native failed (not a "no" answer: the call itself). VISE turns them off after a fault.
-void giveUp(const char* what) {
-    if (g_broken) return;
-    g_broken = true;
-    LOG("VISE refused %s; the screen filters are left to the game until the game restarts", what);
-    releaseAll();  // best effort: VISE ignores held values once it has turned these natives off
+void fail(const char* native) {
+    if (g_dead) return;
+    g_dead = true;
+    LOG("VISE refused %s; the screen filters are left to the game until it restarts", native);
+    dropAll();
 }
 
-bool readGame(VarState& v) {
+// The game's own value of a timecycle value; false if the call itself failed.
+bool gameValue(uint32_t hash, float& out) {
     vf::Native n;
-    n.arg(unsigned(v.hash));
-    if (!n.call(kGetVar)) {
-        giveUp("VISE::_GET_TIMECYCLE_VAR");
-        return false;
-    }
-    v.game = n.retFloat();
+    n.arg(unsigned(hash));
+    if (!n.call(kGetVar)) return false;
+    out = n.retFloat();
     return true;
 }
 
-void hold(int i, float value) {
-    VarState& v = g_vars[i];
-    vf::Native n;
-    n.arg(unsigned(v.hash)).arg(value);
-    if (!n.call(kSetVar)) {
-        giveUp("VISE::_SET_TIMECYCLE_VAR_OVERRIDE");
-        return;
-    }
-    if (!n.retBool()) {
-        // VISE holds at most 64 values at once, for every mod together. Tried again next frame.
-        if (!v.warnedFull) {
-            v.warnedFull = true;
-            LOG("VISE has no free slot to hold %s (64 at once, shared by every mod); it stays the game's for now",
-                kVars[i].name);
+// Sets one slot's override. `first`: also say why a value can't be held.
+void setSlot(Slot& s, bool first) {
+    float target = s.value->off;
+    if (first || s.strength > 0.f) {
+        if (!gameValue(s.hash, s.game)) {
+            fail("VISE::_GET_TIMECYCLE_VAR");
+            return;
         }
-        return;
+        if (std::isnan(s.game)) {
+            if (first) {
+                s.absent = true;
+                LOG("%s: the game has no timecycle value %s; skipped", kEffects[s.effect].label, s.value->name);
+            }
+            if (s.strength > 0.f) return;
+        }
+        if (s.strength > 0.f) target = s.value->off + s.strength * (s.game - s.value->off);
     }
-    if (!v.held) DEBUG("holding %s at %.4f (the game's: %.4f)", kVars[i].name, value, v.game);
-    v.held = true;
-    v.sent = value;
-}
-
-void release(int i) {
-    VarState& v = g_vars[i];
-    if (!v.held) return;
-    v.held = false;
-    v.neutralSince = 0;
+    if (s.absent) return;
     vf::Native n;
-    n.arg(unsigned(v.hash));
-    if (!n.call(kClearVar)) {
-        LOG("couldn't give %s back to the game", kVars[i].name);
+    n.arg(unsigned(s.hash)).arg(target);
+    if (!n.call(kSetVar)) {
+        fail("VISE::_SET_TIMECYCLE_VAR_OVERRIDE");
         return;
     }
-    DEBUG("gave %s back to the game", kVars[i].name);
-}
-
-int releaseAll() {
-    int n = 0;
-    for (int i = 0; i < kVarCount; ++i) {
-        if (!g_vars[i].held) continue;
-        release(i);
-        ++n;
+    if (n.retBool()) {
+        if (!s.held) DEBUG("holding %s at %.3f", s.value->name, double(target));
+        s.held = true;
+    } else if (first || s.held) {
+        // VISE holds at most 64 values at once, shared by every mod.
+        LOG("%s: %s couldn't be held (no free VISE override slot)", kEffects[s.effect].label, s.value->name);
+        s.held = false;
     }
-    return n;
 }
 
-int heldCount() {
-    int n = 0;
-    for (const VarState& v : g_vars) n += v.held ? 1 : 0;
-    return n;
-}
-
-// One line with the game's values now and what is held, for the log.
-void reportValues(const char* why) {
-    char line[1536];
-    int len = snprintf(line, sizeof(line), "%s: holding %d value(s).", why, heldCount());
-    for (int i = 0; i < kVarCount && len > 0 && len < int(sizeof(line)) - 80; ++i) {
-        const VarState& v = g_vars[i];
-        if (!affects(kVars[i].effect) || v.missing) continue;
-        if (!v.held && std::fabs(v.game - kVars[i].neutral) <= kSame) continue;  // neutral and untouched: not news
-        if (v.held)
-            len += snprintf(line + len, sizeof(line) - size_t(len), " %s %.3f->%.3f", kVars[i].name, double(v.game),
-                            double(v.sent));
-        else
-            len += snprintf(line + len, sizeof(line) - size_t(len), " %s %.3f(not held)", kVars[i].name,
-                            double(v.game));
+// Sets every slot (onlyPartial: just the part-strength ones). The first time, logs what each effect got.
+void setAll(bool first, bool onlyPartial = false) {
+    for (int i = 0; i < g_slotCount && !g_dead; ++i) {
+        if (onlyPartial && g_slots[i].strength <= 0.f) continue;
+        setSlot(g_slots[i], first);
     }
-    LOG("%s", line);
-}
-
-void update() {
-    const ULONGLONG now = GetTickCount64();
-    for (int i = 0; i < kVarCount && !g_broken; ++i) {
-        const Var& var = kVars[i];
-        VarState& v = g_vars[i];
-        if (v.missing || !affects(var.effect)) continue;
-        if (!readGame(v)) return;
-        if (!std::isfinite(v.game)) {
-            v.missing = true;
-            release(i);
-            LOG("the game has no timecycle value %s (0x%08X); it is left alone", var.name, v.hash);
+    if (!first || g_dead) return;
+    for (int e = 0; e < kEffectCount; ++e) {
+        if (g_strength[e] >= 1.f) {
+            LOG("%s: left to the game", kEffects[e].label);
             continue;
         }
-        const float keep = g_keep[var.effect];
-        const float target = var.neutral + keep * (v.game - var.neutral);
-        const bool neutral = std::fabs(v.game - var.neutral) <= kSame;
-        if (!neutral) {
-            v.neutralSince = 0;
-            if (!v.held || std::fabs(target - v.sent) > 1e-6f) hold(i, target);
-        } else if (v.held) {
-            if (std::fabs(target - v.sent) > 1e-6f) hold(i, target);
-            if (!v.neutralSince)
-                v.neutralSince = now;
-            else if (now - v.neutralSince >= kReleaseAfterMs)
-                release(i);
+        int held = 0;
+        for (int i = 0; i < g_slotCount; ++i) held += (g_slots[i].effect == e && g_slots[i].held) ? 1 : 0;
+        if (g_strength[e] > 0.f)
+            LOG("%s at %.0f%% of the game's: %d of %d values held", kEffects[e].label, double(g_strength[e]) * 100.0,
+                held, kEffects[e].count);
+        else
+            LOG("%s off: %d of %d values held", kEffects[e].label, held, kEffects[e].count);
+    }
+}
+
+void dropAll() {
+    for (int i = 0; i < g_slotCount; ++i) {
+        Slot& s = g_slots[i];
+        if (!s.held) continue;
+        s.held = false;
+        vf::Native n;
+        n.arg(unsigned(s.hash));
+        if (!n.call(kClearVar)) LOG("couldn't give %s back to the game", s.value->name);
+    }
+}
+
+// Logs the game's own value of each fully-off held value that differs from what is held, a few per line.
+void logGameValues(const char* head) {
+    char line[256];
+    int len = 0, inLine = 0, total = 0;
+    for (int i = 0; i < g_slotCount; ++i) {
+        Slot& s = g_slots[i];
+        if (!s.held || s.strength > 0.f) continue;
+        float g = NAN;
+        if (!gameValue(s.hash, g) || std::isnan(g) || std::fabs(g - s.value->off) < 0.005f) continue;
+        const char* shortName = strncmp(s.value->name, "postfx_", 7) ? s.value->name : s.value->name + 7;
+        len += snprintf(line + len, sizeof(line) - size_t(len), "%s%s %.2f", inLine ? ", " : "", shortName, double(g));
+        ++total;
+        if (++inLine == 4 || len > int(sizeof(line)) - 64) {
+            LOG("%s%s", head, line);
+            len = inLine = 0;
         }
     }
+    if (inLine) LOG("%s%s", head, line);
+    if (!total) LOG("%sthe same as held", head);
 }
 
 bool start() {
-    g_broken = false;
-    g_showingGame = false;
-    g_reported = false;
-    g_nextDebug = 0;
-    for (int i = 0; i < kVarCount; ++i) {
-        g_vars[i] = VarState{};
-        g_vars[i].hash = joaat(kVars[i].name);
-    }
-    bool any = false;
+    g_dead = g_comparing = g_firstReportDone = g_anyPartial = false;
+    g_slotCount = 0;
     for (int e = 0; e < kEffectCount; ++e) {
-        g_keep[e] = readKeep(kEffects[e]);
-        any = any || affects(Effect(e));
+        g_strength[e] = strengthFromIni(kEffects[e]);
+        if (g_strength[e] >= 1.f) continue;
+        g_anyPartial = g_anyPartial || g_strength[e] > 0.f;
+        for (int k = 0; k < kEffects[e].count && g_slotCount < kMaxSlots; ++k) {
+            Slot& s = g_slots[g_slotCount++];
+            s = Slot{};
+            s.value = &kEffects[e].values[k];
+            s.effect = e;
+            s.strength = g_strength[e];
+            s.hash = joaat(s.value->name);
+        }
     }
-    char key[32];
-    vf::iniString(NSF_ID, "CompareKey", "U", key, sizeof(key));
+    char* key = g_compareName;
+    vf::iniString(NSF_ID, "CompareKey", "U", key, sizeof(g_compareName));
     g_compareKey = vf::parseKey(key);
     if (key[0] && !g_compareKey) LOG("CompareKey=%s isn't a key this mod knows; no compare key", key);
+    LOG("compare key: %s", g_compareKey ? key : "none");
 
-    // VISE offers the timecycle natives from 0.4.0 on, for builds whose profile has hooks.timecycle_vars.
-    vf::Native probe;
-    probe.arg(unsigned(g_vars[0].hash));
-    if (!probe.call(kGetVar)) {
-        LOG("this VISE doesn't offer VISE::_GET_TIMECYCLE_VAR (it needs VISE 0.4.0 or newer, with the timecycle hook "
-            "for game 1.0.2.1); nothing is changed");
+    float probe = 0.f;
+    if (!gameValue(joaat("postfx_vignette_intensity"), probe)) {
+        LOG("this VISE has no timecycle overrides (VISE::_GET_TIMECYCLE_VAR); nothing to do");
         return false;
     }
-    if (!std::isfinite(probe.retFloat()))
-        LOG("VISE doesn't know postfx_vignette_intensity; each value the game lacks is left alone");
-
-    char what[256];
-    int len = 0;
-    for (int e = 0; e < kEffectCount; ++e) {
-        const float k = g_keep[e];
-        char part[64];
-        if (k >= 1.f)
-            snprintf(part, sizeof(part), "%s kept", kEffects[e].label);
-        else if (k <= 0.f)
-            snprintf(part, sizeof(part), "%s removed", kEffects[e].label);
-        else
-            snprintf(part, sizeof(part), "%s at %.0f%%", kEffects[e].label, double(k) * 100.0);
-        len += snprintf(what + len, sizeof(what) - size_t(len), "%s%s", e ? ", " : "", part);
+    if (!g_slotCount) {
+        LOG("every filter is left to the game");
+        return true;
     }
-    LOG("%s; compare key %s", what, g_compareKey ? key : "none");
-    if (!any) LOG("every effect is set to 0, so nothing is removed");
-    g_compareWasDown = keyDown();
-    g_startedAt = GetTickCount64();
+    setAll(true);
+    if (g_dead) return false;
+    g_compareDown = compareKeyDown();
+    g_lastSet = g_lastFollow = g_lastGameReport = GetTickCount64();
     return true;
 }
 
 void tick(double) {
-    if (g_broken) return;
-    const bool down = keyDown();
-    if (down && !g_compareWasDown) {
-        g_showingGame = !g_showingGame;
-        if (g_showingGame)
-            LOG("compare: showing the game's own filters (gave back %d value(s)); press again for ours", releaseAll());
-        else
-            LOG("compare: our settings again");
-    }
-    g_compareWasDown = down;
-    if (g_showingGame) return;
-
-    update();
-    if (g_broken) return;
-
+    if (g_dead || !g_slotCount) return;
     const ULONGLONG now = GetTickCount64();
-    if (!g_reported && now - g_startedAt >= 5000) {
-        g_reported = true;
-        reportValues("after 5 s");
+
+    const bool down = compareKeyDown();
+    if (down && !g_compareDown && !menuOpen()) {
+        g_comparing = !g_comparing;
+        if (g_comparing) {
+            dropAll();
+            LOG("compare: the game's own filters (press %s again for these settings)", g_compareName);
+        } else {
+            setAll(false);
+            g_lastSet = g_lastFollow = now;
+            LOG("compare: these settings again");
+        }
     }
-    if (vf::debugOn() && now >= g_nextDebug) {
-        g_nextDebug = now + 10000;
-        reportValues("now");
+    g_compareDown = down;
+    if (g_comparing || g_dead) return;
+
+    if (now - g_lastSet >= kReassertMs) {
+        g_lastSet = g_lastFollow = now;
+        setAll(false);
+        if (!g_firstReportDone && !g_dead) {
+            g_firstReportDone = true;
+            logGameValues("the game had: ");
+        }
+    }
+    if (g_anyPartial && now - g_lastFollow >= kFollowMs) {
+        g_lastFollow = now;
+        setAll(false, true);
+    }
+    if (now - g_lastGameReport >= kGameReportMs) {
+        g_lastGameReport = now;
+        logGameValues("the game's own values now: ");
     }
 }
 
 void stop() {
-    const int n = releaseAll();
-    g_showingGame = false;
-    LOG("gave every held value back to the game (%d)", n);
+    dropAll();
+    g_comparing = false;
+    LOG("gave the screen filters back to the game");
 }
 
 }  // namespace
@@ -396,22 +377,22 @@ void stop() {
 VF_FIX(NoScreenFilter) = {
     NSF_ID,
     "No Screen Filter",
-    "Takes the game's vignette and warm colour filter off; grain, lens effects and heat haze optional.",
-    "0.1.0",
+    "Takes the game's vignette and warm color filter off; grain, lens effects and heat haze optional.",
+    "0.2.0",
     true,
-    "; Each effect: 1 (or true) removes it, 0 (or false) keeps the game's, and a number between 0 and 1 keeps that\r\n"
-    "; share of the game's effect (0.5 keeps half).\r\n"
-    "; The darker edges and top of the screen (the vignette and the screen gradient).\r\n"
+    "; Each filter: 1 (or true) takes it off, 0 (or false) leaves the game's, and a number between 0 and 1 takes that\r\n"
+    "; share of it away (0.5 leaves half).\r\n"
+    "; The dark edges and the darker top of the screen (the vignette and the screen gradient).\r\n"
     "Vignette=1\r\n"
-    "; The warm yellow-green colour filter (colour temperature and tint).\r\n"
-    "ColourFilter=1\r\n"
-    "; Film grain.\r\n"
+    "; The warm yellow-green color filter (color temperature and tint).\r\n"
+    "ColorFilter=1\r\n"
+    "; Film grain that some of the game's screen effects add.\r\n"
     "FilmGrain=0\r\n"
-    "; Chromatic aberration (colour fringes) and lens distortion.\r\n"
+    "; Color fringes at the edges (chromatic aberration) and lens distortion.\r\n"
     "LensEffects=0\r\n"
-    "; The shimmer over hot ground.\r\n"
+    "; The shimmer over hot roads and ground.\r\n"
     "HeatHaze=0\r\n"
-    "; Compare: press to see the game's own filters, press again for these settings. Empty for none.\r\n"
+    "; Press to see the game's own filters, press again for these settings. Empty for none.\r\n"
     "CompareKey=U\r\n",
     nsf::start,
     nsf::tick,

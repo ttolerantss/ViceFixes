@@ -1,193 +1,109 @@
 # First Person: notes
 
-The camera-view control goes on to the game's own first-person view after the farthest third-person view, and the next
-press goes back to the nearest view. It works on foot and in vehicles (each can be switched off in the ini). It doesn't
-add a camera of its own: the game's own first-person mode is used.
+Adds the game's own first-person view to the in-game camera menu, keeps it on once picked, and sets the horizontal
+field of view of the gameplay camera. No camera of its own: the game's first-person mode does the work.
 
-**Not done: the field-of-view setting.** I didn't find where the first-person camera gets its field of view, so the
-fix has no FOV setting and the game's own value is always used. See "Unknown" below for what was found and what's left.
+Method learned from NativeFirstPerson (GPL-3.0-or-later, a VISE plugin in Rust, v0.6.0); no code copied. The facts
+below were read from it and then checked against the 1.0.2.1 exe with dumpbin. 0.1.0 (the view control cycling into
+first person) logged no camera activity in game and has been replaced.
 
-## How the game does it (build 1.0.2.1)
+## What it does (0.2.0)
 
-The player's point of view lives in one camera system, found through the game's type registry under hash `0x2B95EA5E`
-(lookups at `+0x5073C40` and `+0x510C780`; both return the same object). Its fields:
+1. **Prompt.** Each frame the view update (`+0x42240E0`) adds two camera prompts to the camera menu through
+   `AddPrompt(list, action, ctx)` (`+0x417E80`), the second one from `+0x422426F` (action `0xB36375C2`). It reads the
+   first-person action `0x5596A781` back and switches first person itself (`+0x42242C6` onward), but nothing adds
+   that prompt. The fix hooks `AddPrompt` and, only for the call that returns to `+0x4224274`, first adds
+   `0x5596A781` with the same list and context.
+2. **Menu allows it.** In the camera menu's availability function (`+0x36CA3C0`), `mov eax,198h` at `+0x36CA407`
+   becomes `mov eax,1` (5 bytes, checked). Already-changed bytes are accepted (a host may have done it).
+3. **Keeps the choice.** `+0x20B9640(view, ped)` is the last call before the update reads the prompts (one caller,
+   `+0x42242BA`). The fix hooks it and, after the original, runs the choice logic on the point-of-view system:
+   - prompt picked this frame (`+0x14C9A0(count, entries, 0x5596A781)` on the list at `[+0xA9B3E18]` +0xE94/+0xE98),
+     the gameplay director in charge and `+0xE9 == 0`: in first person it records "off"; in third person, if entry is
+     allowed, "on". The game itself switches right after.
+   - "on" and the game is back in third person (or not yet applied), the director in charge and nothing blocking:
+     `SetPov(view, 2)` (`+0x5711080`), `+0xDF = 1`, `+0xD8 = 0`, broadcast (`+0x4224500`).
+   - "off" but still applied (toggle key, or something outside the menu): clear `+0xD4`; once the director is in charge,
+     `SetPov(view, 0)`, then if `+0xE8` the preferred view `+0x6DE5D0(view)` (0 → 2) through `+0x5710FC0(view, v, 1)`,
+     `+0xDF = 1`, `+0xD8 = 1`, broadcast.
+   - Blocking: `+0xD3`, `+0xDE`, (`+0xD6` and `+0xA8 == 0`), `+0xD4`, `+0xE9`, or the hold (`+0x30` set and byte
+     `*[+0x38]` set). "Director in charge": `[+0x98C14E8] == [+0x99FECE8]`.
+4. **No blink.** The camera effect start `+0xB2CB00(fx, layer, ?, float, byte)` (90 callers) is hooked; for the call
+   returning to `+0x4238A82` with layer `0x11`, fx is cleared when it equals the gameplay director's blink hash
+   (`[gd+0x270]+0x190`), first person is active (`gd+0xBEC`), no switch is under way (`gd+0xBF1`, `gd+0xBF2`) and the
+   director is in charge. Optional: first person works without it.
+5. **FOV.** The camera frame handoff `+0xF51CB0(frame)` (one caller, `+0xC6CB20`, frame = `rsp+1D0h`) is hooked. Only
+   for the plain gameplay camera (director count `[+0x98C14F4] == 1`, camera count `[+0x98C15B4] == 1`, dominant ==
+   gameplay director, camera `[+0x98C1580]`, class `[+0x98C1590]` on foot `0xA2E92989` / in vehicle `0x1F13C983`;
+   director table `+0x65B6020`, `gd+0x258 == 1`, `gd+0x25E == 0`, `gd+0x238` and `gd+0x910` == the camera; view from
+   `+0x5073C20()` with table `+0x65B7D70`), with the director's own vertical FOV `gd+0x1D0` as `native`:
+   `vertical = 2·atan(tan(native/2) · tan(h/2) · 9/16 / tan(27°))`, capped at 130° (145° unlocked), written to
+   `frame+0x50` only while it still equals `native` (zoom and blends are left alone). First person uses
+   FovOnFoot/FovInVehicle (default 90°); third person only when FovThirdPerson(/Vehicle) is set. On foot vs vehicle:
+   `IS_PED_IN_ANY_VEHICLE` (`0xE2DA35F466854298`, ped + 3 flags) each tick, else the camera class.
 
-| Field | Meaning (from the code that reads and writes it) |
-|---|---|
-| `+0x98` int | point of view: **0 third person, 2 first person** (1 is used by one other state). `+0x9C` keeps the previous value |
-| `+0xAC` int | the third-person view the player picked: 0 nearest, 1, 2, and 3 (used in some vehicles; then `+0xD9` is set) |
-| `+0xB4`, `+0xD0` | a script's override of the view (SET_FOLLOW_PED_CAM_VIEW_MODE) |
-| `+0xD3`, `+0xDE` | first person not allowed now (scripts) |
-| `+0xD6` with `+0xA8 == 0` | first person not allowed now (a camera request) |
-| `+0x30`/`+0x38` | a camera hold: when both are set and `*(+0x38) != 0`, first person is taken away |
-| `+0xD4` | first person was taken away and comes back when allowed again |
+The source patches call sites while pausing threads. VISE 0.9.8 offers function-start hooks instead (its stub jumps to
+the detour, so `_ReturnAddress()` is the game's call site). The two single-caller functions need no filter; the two
+shared ones are filtered by return address.
 
-The per-frame update is `+0x42240E0` (slot 4 of the type's table at `.rdata +0x65B7D78`). It reads three input actions
-from the game's action list (`[0x14A9B3E18]+0xE94/+0xE98`, entries hashed at `+0x24`):
+## Settings
 
-- `0x5596A781`: **toggles first person** (`+0x98` 0 ↔ 2, through the setter `+0x5711080`). Entering is refused while
-  `+0xD3`, `+0xDE` or (`+0xD6` and `+0xA8 == 0`) is set.
-- `0xBD4A4D8D` and `0xB36375C2`: the view control. It calls the next-view function `+0x42245C0` (from `+0x42243D9`),
-  **but only while `+0x98 == 0`**: the check at `+0x42243CD` skips it in first person. The next view is worked out at
-  `+0x4224870` (views 0..3, skipping the ones the settings bytes `0x14A945100..102` turn off) and wraps from the last
-  to the first.
+The on/off switch is in the game's Settings screen (core). The rest is in the `[FirstPerson]` ini section, re-read
+every second while playing: `FovOnFoot`, `FovInVehicle` (`default` = 90, or 70–120; invalid → 90), `FovThirdPerson`
+(`default` = the game's own; invalid → default), `FovThirdPersonVehicle` (`default` = FovThirdPerson), `UnlockFovCap`
+(70–150), `FollowHostFov` (when VODKA's F10 first-person FOV slider, `[picture] first_person_fov` in its
+`7952987A\settings.ini`, is moved during play, both first-person values follow and are saved), and `ToggleKey`
+(empty by default; a keyboard key that sets the same choice as the menu prompt; this one isn't in the source mod).
 
-Every frame `+0x4224620` takes first person away under the conditions above and brings it back (`+0xD4`) afterwards.
-Much of the game reads `+0x98 == 2`: the follow cameras (`+0xA16710`, `+0xCA7280`), the HUD (`+0x20096xx`), weapons
-(`+0x3D3C4xx`), `+0x4190xxx`, `+0x59CD3xx`, and the helper `+0x5047840`.
+## The host's own first person
 
-**Why the player can't reach it.** First person is only entered through action `0x5596A781`, and the view control never
-leads there (it cycles third-person views only and is skipped in first person). The script command
-SET_FOLLOW_PED_CAM_VIEW_MODE (`0x45F06CF45EEF51DA`) refuses values above 2 (`cmp ecx,2; jbe` at `+0x3CDDBD0`), so
-scripts can't pick it that way either. That nothing presses `0x5596A781` in this build (no control is mapped to it) is
-assumed: I didn't find the input binding tables. The rest of the first-person mode is complete in the code.
+- **VISE 0.9.8** has none: `vise.h` has no camera API and its log shows no first-person lines.
+- **VODKA** (the host exe) has one: F10 → Display → Camera "First-person view", F7, and a FOV slider (its README). The
+  source mod treats such a host by checking that the call sites still call the game's functions. This fix does the same
+  at start and every second: if `+0x42242BA`/`+0x422426F` no longer call `+0x20B9640`/`+0x417E80`, first person is left
+  to the host (hooks removed, the menu byte left as is); if `+0xC6CB20` no longer calls `+0xF51CB0`, the FOV is left to
+  it. On this install VODKA's settings say `first_person = off`.
+- **Kerosene** (bundled with VISE) also has a first-person toggle (`first_person_key`). 0.1.0's log line "first person
+  was switched on by something else" was probably one of these. 0.2.0 no longer stands down for it: like the source
+  mod, it only acts on its own choice; if something else turns first person off while the player chose it, it is put
+  back.
 
-## What the fix does
+## Not matched
 
-1. Hooks the next-view function `+0x42245C0` through VISE (`register_hook`, first 32 bytes checked). The detour acts only
-   when it's called from the view-control branch (return address `+0x42243DE`). The update also calls it from
-   `+0x4224429` to replace a view that isn't available, and those calls pass straight through.
-2. Removes the jump that skips the view control in first person: `75 0F` → `90 90` at `+0x42243D4` (22 bytes around it
-   checked first).
-3. In the detour:
-   - in third person: it calls the original. If the view went up, nothing else happens. If it wrapped (new view ≤ old
-     view: the farthest view came round to the nearest), first person goes on (`SetPov(view, 2)`, the game's setter
-     `+0x5711080`), provided the game would allow it (same conditions as the game's own toggle and hold check). The
-     nearest view stays set underneath.
-   - in first person: `SetPov(view, 0)` and nothing else, so the press lands on the nearest view. The game clears
-     `+0xD4` right after the call, so first person doesn't come back by itself.
-   - in any other state it does nothing (as without the patch).
-4. `stop()` removes the hook, restores the two bytes, and turns first person off if the fix had turned it on.
-
-### When the host has its own first-person view
-
-VODKA's README documents its own first-person view with F7 and a FOV slider on 1.0.2.1 (VODKA is GPL-3.0: I read only its
-README and CHANGELOG, not its code). So the fix stands down in two ways:
-
-- **Byte checks before starting.** FNV-1a 64 hashes of the original code of the camera view update
-  (`+0x42240E0`, 0x420 bytes), the view broadcast (`+0x4224500`, 0xC0), the next-view function (`+0x42245C0`, 0x60),
-  the first-person hold check (`+0x4224620`, 0xE0) and the setter (`+0x5711080`, 0x18). Hashed from the exe, with no
-  relocations in those ranges. If any of them differs, something has patched the camera view code, and the fix logs
-  which part and stays off.
-- **Watching for first person turned on by something else.** Each script frame it calls `_IS_IN_FULL_FIRST_PERSON_MODE`.
-  If first person comes on in a frame where the detour changed nothing and the fix doesn't own it, it was the host
-  (or the game's own toggle). The fix then removes its hook and patch and stays idle until the game restarts or the fix
-  is switched off and on. If first person is already on when the fix starts, it stays off.
-
-A host that adds first person without patching these functions only shows up the second way: the first time its toggle
-is used.
-
-## Natives and addresses
-
-| Item | Id / RVA | Source | Used for |
-|---|---|---|---|
-| `_IS_IN_FULL_FIRST_PERSON_MODE` | `0x6BA55EF6A2A154F5` (handler `+0x3CD4350` → `+0x3CE11C0`) | openrage natives-gta6-merged.json; read in the exe (`+0x98 == 2 \|\| byte +0xD4`) | finding first person switched on by others |
-| `PLAYER_PED_ID`, `GET_VEHICLE_PED_IS_USING` | core | core | on foot or in a vehicle (OnFoot/InVehicles) |
-| next-view function | `+0x42245C0` | exe | hook |
-| view-control call return | `+0x42243DE` | exe | detour filter |
-| skip jump | `+0x42243D4` (`75 0F`) | exe | patch |
-| point-of-view setter | `+0x5711080` | exe | on/off |
-
-Natives found on the way, not used (several are misnamed in the databases):
-
-| Native | DB name | What the exe does |
-|---|---|---|
-| `0xF800DCFF50A3EC2B` (BOOL) | `_SET_VIEW_STREAMING_MODE` (estimate) | `SetPov(view, b*2)`: **switches first person on/off** (`+0x3CD8C10` → `+0x3DDC190` → `+0x1441F8D20`) |
-| `0x9A7EE6A1D6661AD0` (int) | `SET_VEHICLE_POPULATION_BUDGET` | sets the player's third-person view `+0xAC` (0..2 only) |
-| `0x1E41D470FA1C2965` (BOOL) | `_SET_REDUCE_VEHICLE_MODEL_BUDGET` | sets `+0xD9` (the view reads as 1) |
-| `0x45F06CF45EEF51DA` | `SET_FOLLOW_PED_CAM_VIEW_MODE` | script override `+0xB4`/`+0xD0`, values 0..2 only |
-| `0xBCEC04005EA61048` | `_IS_IN_GAMEPLAY_CAM_VIEW_MODE` | effective view == arg (0..2) |
-| `0x3D071693B6654C41` | `_FORCE_FIRST_PERSON_CAM_IN_VEHICLE` (estimate) | bit 5 of camera manager `+0x3F7`; used next to the vehicle check in `+0x4224710` |
-| `0xE391F2AC5DB3E2CB` | `IS_FIRST_PERSON_CAMERA_ACTIVE` | not followed |
-| `0x311391AF095691A5` | `GET_GAMEPLAY_CAM_FOV` | gameplay director (`[0x1499FECE8]`) `+0x1D0` |
-| `0xE1AF7095FB508868` | `GET_FINAL_RENDERED_CAM_FOV` | global float `0x14A02CF90` (a camera frame at `0x14A02CF40`, FOV at `+0x50`) |
-
-GTA V's GET_FOLLOW_PED_CAM_VIEW_MODE, GET/SET_CAM_VIEW_MODE_FOR_CONTEXT have no match in the databases. In this build the
-per-context views are the array `+0xBC..+0xCC` of the same system, filled by `+0x4224500`.
-
-The natives `0xF800...` and `0x9A7E...` would let a script-only version switch first person. I chose the hook instead
-because a script sees the view-control press only after the game has already wrapped to the nearest view (a one-frame
-jump), and in first person the game ignores the press. Also, which PAD action matches `0xBD4A4D8D` isn't verified.
-
-## Verified, assumed, unknown
-
-Verified (by reading the exe, not in game):
-- the fields and functions above, the branch, the hook site bytes, the setter, and that all five hashed ranges are free of
-  relocations;
-- that VISE's `register_hook` (`core/src/entry_hook.cpp`) puts a 5-byte jump and a stub that jumps to the detour
-  without changing anything, so `_ReturnAddress()` in the detour is the game's call site. The first instructions
-  (`push rsi; push rdi; sub rsp,28h`) can be moved, and the target is 8-byte aligned;
-- it builds clean with `build.bat FirstPerson` (/W4 /WX).
-
-Assumed:
-- that nothing maps a control to action `0x5596A781` in this build (why the toggle isn't reachable);
-- that the camera update and the script tick never see half of a change (the detour changes `+0x98` through the game's
-  setter; the tick only acts in frames where the detour did nothing);
-- that first person works in vehicles once `+0x98` is 2 (the vehicle cameras read it, and VODKA documents first person
-  in general, not per vehicle type). If it misbehaves in vehicles, set `InVehicles=0`;
-- that the game never steps the views backwards with this control. The view step comes from the action
-  (`(byte [action+0x9A0] - 1) | 1`, so it could be -1). If it did, first person would come in at each backward step.
-
-Unknown:
-- **Field of view.** The gameplay director's frame is at `+0x180` (FOV at `+0x1D0`), the final frame at `0x14A02CF40`
-  (FOV `+0x50`), the director's virtual table is at `.rdata +0x65B6018`, and the director is created from hashes
-  `0x9C5250F4`/`0x3E9ED27F` (`+0x5715680`). I didn't find the first-person camera object or its metadata. The hashes
-  `0xEE38E8E0` (first person), `0x9C002B5E` and the per-view table at `.rdata +0x65C2D30` turned out to be
-  telemetry names (`+0x2632A20`), not camera metadata. Writing the director's FOV from the script thread would be
-  overwritten by the camera update. A safe FOV needs the first-person camera's own FOV source, or a hook after the
-  director update that scales the FOV in tan space (so zoom keeps working). That hook site isn't identified yet.
-- what `+0x98 == 1` is for, and what `+0xE8` (from settings byte `0x14A945103`) changes beyond per-context views.
+- The source mod's own pause-menu page (sliders, reset) — here the options are ini keys, hot-reloaded.
+- Update checker, VISE version warning, feature alerts, Sony HID, button icons — skipped as asked.
+- Its F10 sync also copies the host's value at start when the host's file is newer than its own ini; here only changes
+  made while playing are followed.
 
 ## Test in game
 
-Use `DebugLog=1` in the `[ViceFixes]` (or `[FirstPerson]`) section for the detail lines.
+Use `DebugLog=1` for the detail lines.
 
-1. Start the game with the fix on. Expect one of these:
-   - `[FirstPerson] ready: the camera-view control goes on to first person after the farthest view (on foot on, in vehicles on)`
-   - or a reason it stays off: `... isn't the game's original code (hash ..., expected ...)` (the host or a mod changed
-     the camera code), `first person is already on, and not from this fix ...`, `couldn't hook the game function at
-     +042245C0: ...`.
-2. On foot, press the view control (Xbox View / VODKA `View = V`) repeatedly. The views should go near → medium → far →
-   **first person** → near. Debug lines: `view 2 -> first person`, then `first person off, back to view 0`.
-3. Look around, aim and fire in first person. Check that the HUD and the weapon look right.
-4. Get into a car in first person, and also press the view control in a car. Vehicles may have a fourth view, then first
-   person. Debug: `view 3 -> first person`. If the vehicle camera is wrong, note which vehicle and try `InVehicles=0`.
-5. Start a mission or a cutscene while in first person. The game should take first person away and bring it back after.
-   No log line is expected for that. If first person ends for good: `first person ended by the game` (debug).
-6. Where a script forbids first person, the press should go on to the near view. Debug: `view 2 -> 0; first person isn't
-   available now: a script has blocked first person`.
-7. Turn the fix off in the VISE menu while in first person. Expect `first person off (the fix was switched off)` and
-   `stopped`. The view control should be normal again.
-8. With VODKA's own first-person option on, press F7. Expect: `first person was switched on by something else (the
-   host's own first-person option?). This fix removes its hook and patch and stays off ...`. After that, F7 should work as
-   VODKA intends.
+1. Start: `[FirstPerson] FOV (horizontal at 16:9): first person on foot 90, ...` and `ready: first person is in the
+   camera menu ...; FOV settings on`. Or a reason: `the host already has its own first-person view ...`,
+   `couldn't hook the game function at +...`.
+2. On foot with a gamepad, open the camera menu: `the first-person prompt is in the camera menu`. A first-person
+   prompt (Y) should show. Pick it: first person. Debug: `first-person prompt picked (now on)`.
+3. Pick it again: back to third person at the preferred distance (`... (now off)`).
+4. In first person, get into a car and out again: first person should come back by itself (`first person put back on`).
+5. Cutscene / mission camera in first person: the game takes over, first person returns after.
+6. FOV: `FOV applied to the camera`. Set `FovOnFoot=110` in the ini while playing: the view widens within a second;
+   aim (zoom) still narrows it. Try `FovThirdPerson=100`.
+7. `ToggleKey=F7` (with VODKA's F7 shortcut off): the key switches first person.
+8. Turn the fix off in Settings while in first person: `first person off (the fix was switched off)`.
+9. With VODKA's "First-person view" on: `the host ... has its own first-person view` and F7 works as VODKA intends.
 
-## Search log
+## Facts used (all build 1.0.2.1)
 
-| Query / source | Hits |
+| Item | RVA / value |
 |---|---|
-| openrage `natives-gta6-merged.json` (build 1.0.2.1): name/estimate regex `VIEW_MODE\|FIRST_PERSON\|FOLLOW_PED\|FOLLOW_VEH\|_FOV\|CAM_CONTEXT\|first.person\|view mode` | 14 |
-| same file: the whole CAMERA and CAM namespaces plus unnamed `CAMERA::` estimates | ~125 entries read |
-| same file: `GET_FOLLOW_PED_CAM_VIEW_MODE`, `GET_CAM_VIEW_MODE_FOR_CONTEXT`, `SET_CAM_VIEW_MODE_FOR_CONTEXT` | 0 |
-| same file: natives by handler RVA `0x03CD8xxx` (to name `+0x3CD8BC0`, `+0x3CD8C10`) | 3 |
-| same file: PAD namespace (control natives take action hashes) | 21 |
-| OnlyMoisties/gta6-native-db `natives.tsv` (6650 lines): `view_mode\|first_person\|FOLLOW_PED_CAM\|FOLLOW_VEHICLE_CAM` | 0 |
-| NotHGM/gta6-hash-database `data/community`, `data/game`: `a954340e`, `05d06671`, `2b95ea5e`, `53691425`, `9be3c0bc` | 0 |
-| DurtyFree/gta-vi-data-dumps: `firstperson\|first_person` | 4 files (anim dicts, enums, pickups, weapons; none about the camera) |
-| DurtyFree dumps + OnlyMoisties natives.json + game `bindings.ini`: joaat names / literals of 12 camera and action hashes | 0 |
-| q8j-dev/gta-6-decompile `tools/symbols`: camera RTTI names; function/place names around `0x14422xxxx` | 0 RTTI; places guessed as "weapons" (wrong) |
-| exe disassembly (dumpbin, whole .text): callers of `+0x50A0BF0` (effective view) | 17 |
-| exe: writes of `+0xAC` near the system lookups | 2 (`+0x41F8E20` native path, `+0x4213C94` unrelated) |
-| exe: immediate `0x2B95EA5E` | 3 lookups + type id functions `+0x4224080/+0x42240A0` |
-| exe: reads of `[system]+0x98` right after a system lookup | 10 |
-| exe: callers of `+0x5047840` (is first person) | 0 direct |
-| exe: immediates `0xEE38E8E0`, `0x9C002B5E`, `0xA954340E`, `0x05D06671` | 7, 1, 1, 1 |
-| exe: references to the final frame `0x14A02CExx/CFxx` | ~80, frame writer not identified |
-| exe: `.reloc` entries inside the five hashed ranges | 0 |
-| VISE source: `core/src/entry_hook.cpp`, `jump_hook.cpp`, `offline_core.cpp` (`add_hook`), `examples/cpp-hook-mod` | hook mechanics confirmed |
-| VODKA install docs (`README.md`, `CHANGELOG.md`; GPL-3.0, docs only): `first.person\|F7\|fov` | README 3, CHANGELOG 6 (own first-person view with F7 and FOV 70–120° on 1.0.2.1) |
-| dliedke/gta6master-vodka (MIT): README only | no first-person feature |
-| PortWatch `/api/lab/mods` (390 mods): `first.?person\|fov\|field of view\|camera view` | ~15. Two on the clean-room list skipped unread. No other first-person camera mod (a Tobii head-tracking mod, trainers, launchers) |
-| Local clones not opened because they might be copies of a clean-room project: PEVsufferer_ViceCam, crxhvrd_simplecameraVI, reqlay_fp-drivecam, jokinclown1_gta6-vr-mod | not read |
-
-Sources used for code: none copied. VISE (MIT) only as the hook API, through the core.
+| hook: before the prompts (1 caller `+0x42242BA`) | `+0x20B9640`, 16 bytes checked |
+| hook: AddPrompt (filter: return `+0x4224274`) | `+0x417E80`, 24 bytes checked |
+| hook: effect start (filter: return `+0x4238A82`) | `+0xB2CB00`, 24 bytes checked |
+| hook: frame handoff (1 caller `+0xC6CB20`) | `+0xF51CB0`, 18 bytes checked; also `+0xC6CB18`, `+0xF5202A`, `+0x53AFAC5`, `+0x5073C20` checked |
+| patch | `+0x36CA407`: `B8 98 01 00 00` → `B8 01 00 00 00` |
+| first-person action | `0x5596A781` |
+| game functions called | `+0x5711080` SetPov, `+0x6DE5D0`, `+0x5710FC0`, `+0x4224500`, `+0x14C9A0`, `+0x5073C20` |
+| globals | `+0xA9B3E18`, `+0x98C14E8`, `+0x99FECE8`, `+0x98C14F4`, `+0x98C1580`, `+0x98C1590`, `+0x98C15B4` |
+| view fields | `+0x30/+0x38` hold, `+0x98` pov, `+0xA8`, `+0xD3`, `+0xD4`, `+0xD6`, `+0xD8`, `+0xDE`, `+0xDF`, `+0xE8`, `+0xE9` |
+| director fields | `+0x1D0` FOV, `+0x238`, `+0x258`, `+0x25E`, `+0x270`→`+0x190`, `+0x910`, `+0xBEC`, `+0xBF1`, `+0xBF2` |

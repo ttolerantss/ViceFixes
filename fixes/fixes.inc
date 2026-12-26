@@ -4,6 +4,7 @@
     X(MoreVehicleStorage) \
     X(NoScreenFilter) \
     X(QuitGame) \
+    X(HideStore) \
     X(NoFlightLimits) \
     X(Prone) \
     X(NoForcedWalk) \

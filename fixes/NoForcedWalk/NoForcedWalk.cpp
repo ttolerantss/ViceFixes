@@ -399,6 +399,11 @@ void tick(double dt) {
 
     const bool onFoot = !vf::vehicleOf(ped).valid();
     if (!onFoot) return;
+    if (vf::playerProne()) {  // Prone caps the speed while lying down and getting up: leave it to Prone
+        setBlockTarget(ped, false);
+        g_noSprint = 0;
+        return;
+    }
 
     setSprintCap(ped);
     g_held = true;

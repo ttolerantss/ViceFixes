@@ -1,17 +1,19 @@
-// Hide Store: meant to take the "Store" row out of the pause menu.
+// Hide Store: takes the Store row out of the pause menu's sidebar.
 //
-// This build does NOT change the menu. No hide or remove operation for a pause menu row is verified on build 1.0.2.1
-// (see NOTES.md), and the two places where the list is built (the layout-source parser and the widget attach) are
-// already detoured by VISE itself, so a plugin can't hook them. What it does, read-only: each time the pause menu is
-// on screen (the first few times), it finds the pause list's widgets, works out which row is Store from its icon, and
-// logs the row order and the state bytes a later hide would need. Nothing in the game is written.
+// The pause page has an "enter" function that the game calls while the page is up. This fix hooks it (through VISE) and,
+// after the game's own code has run, finds the sidebar list in the live page, picks out the Store row by its label and
+// unlinks it from the list: the rows after it move up one place and the list's count drops by one. The row widget is
+// only unlinked, never freed. The game builds the sidebar again (with Store) each time the menu opens, so the check
+// runs again every half second while the page is up. Every structure is checked before it's read or written; if
+// anything doesn't match, the menu is left alone and the reason is logged.
+//
+// See NOTES.md for where every address and value comes from.
 #include <windows.h>
 
 #include <atomic>
-#include <cstdio>
+#include <cstdint>
 #include <cstring>
-#include <unordered_set>
-#include <vector>
+#include <initializer_list>
 
 #include "vf.h"
 
@@ -22,207 +24,384 @@
 namespace hs {
 namespace {
 
-// ---- addresses (build 1.0.2.1; sources in NOTES.md) -----------------------------------------------------------------
-constexpr uint64_t kHudSlot = 0x0999ABD8;      // holds the HUD screen manager's address
-constexpr uint32_t kPauseMenuHash = 0x01C46AD2;  // "PauseMenu" in the manager's screen table
-constexpr uint64_t kRowVtable = 0x06310470;    // pause row widget
-constexpr uint64_t kRowVtableFirst = 0x022CC910;  // its first slot, checked before anything is trusted
-constexpr uint64_t kIconVtable = 0x0619DBA0;   // pause row icon widget
-constexpr uint64_t kIconSet = 0xF12C8D5E71C5119Bull;  // the pause icons' texture set, at icon +0x188
-constexpr size_t kIconSetOff = 0x188, kIconHashOff = 0x190;
-constexpr size_t kChildCount = 0x16C, kChildArray = 0x170;  // a panel's children
+// ---- build 1.0.2.1 (RVAs and values; sources in NOTES.md) ------------------------------------------------------------
+// The pause page's enter function: (page, a, b, c). Hooked after these 16 bytes are checked.
+constexpr uint64_t kEnterFn = 0x057E5680;
+constexpr uint8_t kEnterHead[16] = {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC,
+                                    0x38, 0x48, 0x89, 0xCF, 0x8B, 0x89, 0x48, 0x01};
+constexpr size_t kPageId = 0x188;     // u32: which page this is
+constexpr size_t kPageReady = 0x181;  // byte: 0 while the page is torn down / not set up
+constexpr uint32_t kLandingPage = 0xEC2120BE;  // the pause landing page (the one with the sidebar)
 
-struct IconName { uint32_t normal, focused; const char* name; };
-constexpr IconName kIcons[] = {
-    {0xEEEF2841u, 0xB832F9A3u, "Settings"}, {0x54853F96u, 0xFB7201DBu, "Map"},
-    {0x49F450F8u, 0x93D02962u, "Game"},     {0xFC40FF6Eu, 0x803C5B31u, "Store"},
-    {0xBC3F3895u, 0xC07F5D37u, "Help"},     {0x22160851u, 0x4FAF39EFu, "Photo Studio"},
-    {0x0BC80642u, 0xBD1D2485u, "Quit"},
-};
+// Three small game functions used to reach the live widgets.
+// Page key from a page id: `mov [rdx],ecx; ret`, so the key is the id itself. Only its bytes are checked.
+constexpr uint64_t kPageKeyFn = 0x00019DA0;
+constexpr uint8_t kPageKeyHead[3] = {0x89, 0x0A, 0xC3};
+// The live view for a page key: view(key).
+constexpr uint64_t kViewFn = 0x0169DA90;
+constexpr uint8_t kViewHead[16] = {0x56, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8D, 0x54,
+                                   0x24, 0x2C, 0x48, 0x8D, 0x74, 0x24, 0x28, 0x89};
+// The child container of a widget: container(widget), or null.
+constexpr uint64_t kContainerFn = 0x00593240;
+constexpr uint8_t kContainerHead[16] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8D,
+                                        0x7C, 0x24, 0x24, 0x48, 0x89, 0xCE, 0x48, 0x89};
+constexpr size_t kKidCount = 0x16C;  // u32 in a container
+constexpr size_t kKidArray = 0x170;  // pointer to an array of widget pointers
 
-int g_reports = 0;              // pause menu openings looked at
-constexpr int kMaxReports = 3;
-bool g_wasShown = false;
-std::atomic<bool> g_busy{false};
-std::atomic<bool> g_stop{false};
+// Widget classes, by vtable.
+constexpr uint64_t kListClass = 0x0631AD00;
+constexpr uint64_t kRowClass = 0x06310470;
+constexpr uint64_t kTextClass = 0x061A2C90;
+constexpr uint64_t kFocusClass = 0x061B9AE0;  // a focus behavior attached to a widget
+constexpr size_t kNodeId = 0x134;             // u32 layout id of a widget
+constexpr uint32_t kSidebarId = 0x2482E34C;   // the sidebar list
+constexpr size_t kTextLabel = 0x198;          // u32 label hash of a text widget
+constexpr uint32_t kStoreLabel = 0x487E79D9;
+constexpr uint32_t kSettingsLabel = 0x2226FB22;
+constexpr size_t kBehaviors = 0x78;  // widget -> behavior set: +0 array, +8 u16 count
+constexpr size_t kFocused = 0x40;    // byte in a focus behavior: nonzero while focused
+
+// Limits for the walks (a broken tree must never keep us busy).
+constexpr int kFindNodes = 768, kFindDepth = 16;  // looking for the sidebar
+constexpr int kRowNodes = 128, kRowDepth = 8;     // inside one row
+constexpr uint32_t kMaxKids = 256;
+constexpr uint32_t kMinRows = 3, kMaxRows = 64;
+
+constexpr uint64_t kRecheckMs = 500;  // the check runs again this often while the page is up
+constexpr int kTriesPerCheck = 24;    // enter calls to wait for the sidebar per check
+
+// ---- state ---------------------------------------------------------------------------------------------------------
+using EnterFn = uint64_t(__fastcall*)(void*, uint64_t, uint64_t, uint64_t);
+using ViewFn = void*(__fastcall*)(uint32_t);
+using ContainerFn = void*(__fastcall*)(void*);
+
+EnterFn g_enterReal = nullptr;
+ViewFn g_view = nullptr;
+ContainerFn g_container = nullptr;
+vise_handle_t g_hook{};
 uint64_t g_base = 0, g_end = 0;
 
+std::atomic<bool> g_running{false};
+std::atomic<int> g_inside{0};  // detours still inside our check (stop waits for 0)
+std::atomic<bool> g_busy{false};
+
+// Touched only inside the check (one at a time, g_busy).
+uint64_t g_page = 0;
+uint64_t g_checkAt = 0;
+bool g_checked = false;
+int g_tries = 0;
+int g_removed = 0, g_logged = 0;
+
+// ---- memory --------------------------------------------------------------------------------------------------------
 template <class T>
 bool rd(uint64_t at, T& v) {
-    return at && vf::readMem(reinterpret_cast<const void*>(at), &v, sizeof(v));
+    return at >= 0x10000 && vf::readMem(reinterpret_cast<const void*>(at), &v, sizeof(v));
 }
-bool plausible(uint64_t p) { return p >= 0x10000 && (p >> 47) == 0 && (p & 7) == 0; }
 bool inImage(uint64_t p) { return p >= g_base && p < g_end; }
 
-// The PauseMenu screen component, or 0. Same reads and visibility test VISE documents for its pause gate.
-uint64_t pauseComponent(bool* shown) {
-    *shown = false;
-    uint64_t mgr = 0, table = 0;
-    uint16_t count = 0;
-    if (!rd(g_base + kHudSlot, mgr) || !plausible(mgr) || !rd(mgr + 0x20, table) || !plausible(table) ||
-        !rd(mgr + 0x28, count) || count == 0 || count > 512)
-        return 0;
-    for (uint16_t i = 0; i < count; ++i) {
-        uint32_t hash = 0;
-        uint64_t comp = 0;
-        if (!rd(table + i * 16ull, hash) || hash != kPauseMenuHash) continue;
-        if (!rd(table + i * 16ull + 8, comp) || !plausible(comp)) return 0;
-        uint32_t vis = 0;
-        uint16_t hidden = 0;
-        uint8_t state = 0;
-        if (rd(comp + 0x34, vis) && rd(comp + 0x38, hidden) && rd(comp + 0x3A, state))
-            *shown = state == 2 && hidden == 0 && ((vis & 2) || !(vis & 1));
-        return comp;
-    }
-    return 0;
+bool isCode(uint64_t p) {
+    MEMORY_BASIC_INFORMATION mi{};
+    if (p < 0x10000 || !VirtualQuery(reinterpret_cast<const void*>(p), &mi, sizeof(mi))) return false;
+    const DWORD exec = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    return mi.State == MEM_COMMIT && !(mi.Protect & PAGE_GUARD) && (mi.Protect & exec);
 }
 
-const char* iconOf(uint64_t node, int depth) {
-    uint64_t vt = 0;
-    if (depth > 6 || !rd(node, vt)) return nullptr;
-    if (vt == g_base + kIconVtable) {
-        uint64_t set = 0;
-        uint32_t hash = 0;
-        if (rd(node + kIconSetOff, set) && set == kIconSet && rd(node + kIconHashOff, hash))
-            for (const IconName& n : kIcons)
-                if (hash == n.normal || hash == n.focused) return n.name;
-    }
-    int32_t count = 0;
-    uint64_t kids = 0;
-    if (!rd(node + kChildCount, count) || count < 1 || count > 32 || !rd(node + kChildArray, kids) || !plausible(kids))
-        return nullptr;
-    for (int32_t i = 0; i < count; ++i) {
-        uint64_t c = 0;
-        if (rd(kids + i * 8ull, c) && plausible(c))
-            if (const char* n = iconOf(c, depth + 1)) return n;
-    }
-    return nullptr;
+// The class (vtable RVA) of a widget, or 0 if it doesn't look like a game object.
+uint64_t classOf(uint64_t w) {
+    uint64_t vt = 0, first = 0;
+    if (!rd(w, vt) || !inImage(vt) || !rd(vt, first) || !inImage(first) || !isCode(first)) return 0;
+    return vt - g_base;
 }
 
-// A widget holding six or more pause rows: the pause list.
-int rowsIn(uint64_t w) {
-    int32_t count = 0;
-    uint64_t vt = 0, kids = 0;
-    if (!rd(w, vt) || !inImage(vt) || !rd(w + kChildCount, count) || count < 6 || count > 64 || !rd(w + kChildArray, kids) ||
-        !plausible(kids))
-        return 0;
-    int rows = 0;
-    for (int32_t i = 0; i < count; ++i) {
-        uint64_t r = 0, rvt = 0;
-        if (rd(kids + i * 8ull, r) && plausible(r) && rd(r, rvt) && rvt == g_base + kRowVtable) ++rows;
-    }
-    return rows;
+// Swaps an 8- or 4-byte value only if it still holds `was`.
+template <class T>
+bool swapIf(uint64_t at, T was, T now) {
+    T cur{};
+    if (!rd(at, cur) || cur != was) return false;
+    if (!vf::writeMem(reinterpret_cast<void*>(at), &now, sizeof(now))) return false;
+    return rd(at, cur) && cur == now;
 }
 
-void report(uint64_t list) {
-    int32_t count = 0;
-    uint64_t kids = 0;
-    rd(list + kChildCount, count);
-    rd(list + kChildArray, kids);
-    uint64_t lvt = 0;
-    rd(list, lvt);
-    LOG("pause list found: widget vtable +%08llX, %d children", (unsigned long long)(lvt - g_base), count);
-    int storeAt = -1;
-    for (int32_t i = 0; i < count && i < 64; ++i) {
-        uint64_t r = 0, rvt = 0;
-        if (!rd(kids + i * 8ull, r) || !rd(r, rvt)) continue;
-        const bool row = rvt == g_base + kRowVtable;
-        const char* icon = row ? iconOf(r, 0) : nullptr;
-        uint32_t f148 = 0;
-        uint8_t b155 = 0;
-        int32_t kidsOfRow = 0;
-        rd(r + 0x148, f148);
-        rd(r + 0x155, b155);
-        rd(r + kChildCount, kidsOfRow);
-        uint8_t head[0x40] = {};
-        vf::readMem(reinterpret_cast<const void*>(r + 0x140), head, sizeof(head));
-        char hex[0x40 * 3 + 1] = {};
-        for (int k = 0; k < 0x40; ++k) snprintf(hex + k * 3, 4, "%02X ", head[k]);
-        LOG("  child %d: %s icon=%s +0x148=%08X +0x155=%u children=%d", i, row ? "row" : "other",
-            icon ? icon : "?", f148, b155, kidsOfRow);
-        DEBUG("    +0x140: %s", hex);
-        if (icon && !strcmp(icon, "Store")) storeAt = i;
-    }
-    if (storeAt >= 0)
-        LOG("the Store row is child %d of the pause list. Nothing was changed: no verified way to hide a row yet", storeAt);
-    else
-        LOG("no row with the Store icon was found in the pause list");
-}
+// ---- the widget tree -----------------------------------------------------------------------------------------------
+struct Kids {
+    uint64_t p[kMaxKids];
+    uint32_t n = 0;
+};
 
-DWORD WINAPI searchThread(void* p) {
-    const uint64_t comp = reinterpret_cast<uint64_t>(p);
-    const ULONGLONG t0 = GetTickCount64();
-    std::vector<uint64_t> nodes;
-    std::unordered_set<uint64_t> seen;
-    nodes.push_back(comp);
-    seen.insert(comp);
-    uint64_t found = 0;
-    for (size_t i = 0; i < nodes.size() && nodes.size() < 400000 && !g_stop.load(); ++i) {
-        if ((i & 0x3FF) == 0 && GetTickCount64() - t0 > 5000) break;
-        if (rowsIn(nodes[i]) >= 6) {
-            found = nodes[i];
-            break;
-        }
-        uint64_t buf[0x40];
-        if (!vf::readMem(reinterpret_cast<const void*>(nodes[i]), buf, sizeof(buf))) continue;
-        for (uint64_t q : buf)
-            if (plausible(q) && !inImage(q) && seen.insert(q).second) nodes.push_back(q);
+// A widget's children through the game's own container lookup. False if anything is unreadable.
+bool kidsOf(uint64_t w, Kids& out) {
+    out.n = 0;
+    if (!classOf(w)) return false;
+    const uint64_t c = reinterpret_cast<uint64_t>(g_container(reinterpret_cast<void*>(w)));
+    if (!c) return true;  // no children
+    uint32_t n = 0;
+    uint64_t arr = 0;
+    if (!classOf(c) || !rd(c + kKidCount, n) || n > kMaxKids) return false;
+    if (n && !rd(c + kKidArray, arr)) return false;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint64_t k = 0;
+        if (!rd(arr + i * 8ull, k) || !k) return false;
+        out.p[out.n++] = k;
     }
-    if (g_stop.load()) {
-        g_busy.store(false);
-        return 0;
-    }
-    if (found)
-        report(found);
-    else
-        LOG("the pause list wasn't found from the PauseMenu component (%zu objects, %llu ms)", nodes.size(),
-            (unsigned long long)(GetTickCount64() - t0));
-    g_busy.store(false);
-    return 0;
-}
-
-bool start() {
-    g_base = vf::gameBase();
-    if (!g_base) {
-        LOG("the game isn't build 1.0.2.1; not looking");
-        return false;
-    }
-    uint32_t pe = 0, size = 0;
-    rd(g_base + 0x3C, pe);
-    rd(g_base + pe + 0x18 + 0x38, size);
-    g_end = g_base + size;
-    uint64_t first = 0;
-    if (!rd(g_base + kRowVtable, first) || first != g_base + kRowVtableFirst) {
-        LOG("the pause row widget isn't where expected (vtable slot +%08llX holds %016llX); not looking",
-            (unsigned long long)kRowVtable, (unsigned long long)first);
-        return false;
-    }
-    LOG("this build only reports where the Store row is; it doesn't hide it yet (see NOTES.md)");
-    g_reports = 0;
-    g_wasShown = false;
-    g_stop.store(false);
     return true;
 }
 
-void tick(double) {
-    if (g_reports >= kMaxReports || g_busy.load()) return;
-    bool shown = false;
-    const uint64_t comp = pauseComponent(&shown);
-    if (shown && !g_wasShown && comp) {
-        ++g_reports;
-        DEBUG("pause menu on screen (component %016llX); looking for its list", (unsigned long long)comp);
-        g_busy.store(true);
-        // If its rows aren't built yet, the next opening is looked at (up to 3).
-        HANDLE t = CreateThread(nullptr, 0, &searchThread, reinterpret_cast<void*>(comp), 0, nullptr);
-        if (t) CloseHandle(t);
-        else g_busy.store(false);
+// Breadth-first from the live view to the sidebar list.
+uint64_t findSidebar(uint64_t view) {
+    static uint64_t queue[kFindNodes];
+    static int depth[kFindNodes];
+    static Kids kids;
+    int head = 0, tail = 0;
+    queue[tail] = view;
+    depth[tail++] = 0;
+    while (head < tail) {
+        const uint64_t w = queue[head];
+        const int d = depth[head++];
+        uint32_t id = 0;
+        if (classOf(w) == kListClass && rd(w + kNodeId, id) && id == kSidebarId) return w;
+        if (d >= kFindDepth || !kidsOf(w, kids)) continue;
+        for (uint32_t i = 0; i < kids.n; ++i) {
+            bool seen = false;
+            for (int j = 0; j < tail && !seen; ++j) seen = queue[j] == kids.p[i];
+            if (seen) continue;
+            if (tail >= kFindNodes) return 0;
+            queue[tail] = kids.p[i];
+            depth[tail++] = d + 1;
+        }
     }
-    g_wasShown = shown;
+    return 0;
+}
+
+// What one sidebar row is, from its own subtree.
+struct RowInfo {
+    bool store = false, settings = false;
+    bool focused = false;  // or its focus couldn't be read: either way it isn't touched
+};
+
+void readFocus(uint64_t w, RowInfo& r) {
+    uint64_t set = 0, arr = 0;
+    uint16_t n = 0;
+    if (!rd(w + kBehaviors, set) || !set) return;
+    if (!rd(set, arr) || !rd(set + 8, n) || !arr || n > 64) return;
+    for (uint16_t i = 0; i < n; ++i) {
+        uint64_t b = 0, vt = 0;
+        if (!rd(arr + i * 8ull, b) || !b || !rd(b, vt) || vt != g_base + kFocusClass) continue;
+        uint8_t f = 1;
+        if (!rd(b + kFocused, f) || f) r.focused = true;
+    }
+}
+
+bool readRow(uint64_t row, RowInfo& r) {
+    static uint64_t stack[kRowNodes];
+    static int depth[kRowNodes];
+    static uint64_t seen[kRowNodes];
+    static Kids kids;
+    int top = 0, nSeen = 0;
+    stack[top] = row;
+    depth[top++] = 0;
+    while (top) {
+        --top;
+        const uint64_t w = stack[top];
+        const int d = depth[top];
+        bool dup = false;
+        for (int j = 0; j < nSeen && !dup; ++j) dup = seen[j] == w;
+        if (dup) continue;
+        if (nSeen >= kRowNodes || d > kRowDepth) return false;
+        const uint64_t cls = classOf(w);
+        if (!cls || !kidsOf(w, kids)) return false;
+        seen[nSeen++] = w;
+        if (cls == kTextClass) {
+            uint32_t label = 0;
+            if (rd(w + kTextLabel, label)) {
+                if (label == kStoreLabel) r.store = true;
+                if (label == kSettingsLabel) r.settings = true;
+            }
+        }
+        readFocus(w, r);
+        if (top + int(kids.n) > kRowNodes) return false;
+        for (uint32_t i = 0; i < kids.n; ++i) {
+            stack[top] = kids.p[i];
+            depth[top++] = d + 1;
+        }
+    }
+    return true;
+}
+
+// ---- the check -----------------------------------------------------------------------------------------------------
+// One look at the live sidebar. Returns true when it's done (Store removed, not there, or refused for good this time),
+// false when the sidebar isn't ready yet.
+bool checkSidebar() {
+    const uint64_t view = reinterpret_cast<uint64_t>(g_view(kLandingPage));  // page key == page id (see kPageKeyFn)
+    if (!view) return false;
+    const uint64_t list = findSidebar(view);
+    if (!list) return false;
+    static Kids rows;
+    if (!kidsOf(list, rows)) return false;
+
+    int storeAt = -1, stores = 0, settings = 0;
+    bool storeFocused = false;
+    for (uint32_t i = 0; i < rows.n; ++i) {
+        if (classOf(rows.p[i]) != kRowClass) continue;
+        RowInfo r;
+        if (!readRow(rows.p[i], r)) return false;  // a row still being built
+        if (r.settings) ++settings;
+        if (r.store && !r.settings) {
+            ++stores;
+            storeAt = int(i);
+            storeFocused = r.focused;
+        }
+    }
+    // The Settings row proves this is the sidebar. Rows that VISE adds (Quit Game and the like) are copies of it and
+    // may carry its label too, so more than one is fine.
+    if (settings < 1) return false;
+    if (g_logged < 6) {
+        ++g_logged;
+        DEBUG("sidebar: %u children, Store at %d, %d Settings-labeled row(s)", rows.n, storeAt, settings);
+    }
+    if (stores == 0) return true;  // already gone
+    if (stores > 1) {
+        LOG("more than one Store row: the menu is left alone");
+        return true;
+    }
+    if (storeFocused) {
+        DEBUG("the Store row has focus: left alone this time");
+        return true;
+    }
+
+    // The list must be its own container, and its array must hold exactly what the lookup gave.
+    uint32_t count = 0;
+    uint64_t arr = 0;
+    if (classOf(list) != kListClass || !rd(list + kKidCount, count) || !rd(list + kKidArray, arr) || count != rows.n ||
+        count < kMinRows || count > kMaxRows) {
+        LOG("the sidebar's count doesn't add up (%u / %u): the menu is left alone", count, rows.n);
+        return true;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t k = 0;
+        if (!rd(arr + i * 8ull, k) || k != rows.p[i]) {
+            LOG("the sidebar's array isn't what the lookup returned: the menu is left alone");
+            return true;
+        }
+    }
+
+    // Move the later rows up one place (a row is briefly listed twice, never missing), then lower the count.
+    uint32_t moved = 0;
+    for (uint32_t i = uint32_t(storeAt); i + 1 < count; ++i, ++moved) {
+        if (!swapIf<uint64_t>(arr + i * 8ull, rows.p[i], rows.p[i + 1])) break;
+    }
+    const bool shifted = moved == count - 1 - uint32_t(storeAt);
+    if (!shifted || !swapIf<uint32_t>(list + kKidCount, count, count - 1)) {
+        for (uint32_t j = moved; j-- > 0;) {
+            const uint32_t at = uint32_t(storeAt) + j;
+            swapIf<uint64_t>(arr + at * 8ull, rows.p[at + 1], rows.p[at]);
+        }
+        LOG("couldn't unlink the Store row; put back as it was");
+        return true;
+    }
+
+    static Kids after;
+    bool same = kidsOf(list, after) && after.n == count - 1;
+    for (uint32_t i = 0, j = 0; same && i < count; ++i) {
+        if (int(i) == storeAt) continue;
+        same = after.p[j++] == rows.p[i];
+    }
+    if (!same) LOG("the sidebar doesn't read back as expected after removing Store; if the menu looks wrong, restart");
+    if (g_removed < 3)
+        LOG("Store row removed (row %d of %u)", storeAt, count);
+    else
+        DEBUG("Store row removed (row %d of %u)", storeAt, count);
+    ++g_removed;
+    return true;
+}
+
+void onEnter(uint64_t page) {
+    uint32_t id = 0;
+    uint8_t ready = 0;
+    if (!page || !rd(page + kPageId, id) || id != kLandingPage) return;
+    if (page != g_page) {
+        g_page = page;
+        g_checked = false;
+        g_tries = 0;
+    }
+    if (!rd(page + kPageReady, ready)) return;
+    if (!ready) {
+        g_checked = false;
+        g_tries = 0;
+        return;
+    }
+    const uint64_t now = GetTickCount64();
+    if (now - g_checkAt >= kRecheckMs) {
+        g_checkAt = now;
+        g_checked = false;
+        g_tries = 0;
+    }
+    if (g_checked || g_tries >= kTriesPerCheck) return;
+    ++g_tries;
+    if (checkSidebar()) g_checked = true;
+    else if (g_tries == kTriesPerCheck) DEBUG("the sidebar wasn't ready in %d tries", kTriesPerCheck);
+}
+
+uint64_t __fastcall enterDetour(void* page, uint64_t a, uint64_t b, uint64_t c) {
+    const uint64_t r = g_enterReal(page, a, b, c);
+    ++g_inside;
+    if (g_running.load() && !g_busy.exchange(true)) {
+        onEnter(reinterpret_cast<uint64_t>(page));
+        g_busy.store(false);
+    }
+    --g_inside;
+    return r;
+}
+
+// ---- the fix -------------------------------------------------------------------------------------------------------
+bool start() {
+    g_base = vf::gameBase();
+    if (!g_base) {
+        LOG("not game build 1.0.2.1: off");
+        return false;
+    }
+    uint32_t pe = 0, size = 0;
+    if (!rd(g_base + 0x3C, pe) || !rd(g_base + pe + 0x18 + 0x38, size) || !size) return false;
+    g_end = g_base + size;
+
+    if (!vf::bytesAre(kPageKeyFn, kPageKeyHead, sizeof(kPageKeyHead)) ||
+        !vf::bytesAre(kViewFn, kViewHead, sizeof(kViewHead)) ||
+        !vf::bytesAre(kContainerFn, kContainerHead, sizeof(kContainerHead))) {
+        LOG("the pause menu's lookup functions aren't what this fix expects: the Store row stays");
+        return false;
+    }
+    // Each widget class's first four slots must point at game code.
+    for (uint64_t cls : {kListClass, kRowClass, kTextClass, kFocusClass}) {
+        for (int i = 0; i < 4; ++i) {
+            uint64_t fn = 0;
+            if (!rd(g_base + cls + i * 8ull, fn) || !inImage(fn) || !isCode(fn)) {
+                LOG("the pause menu's widget classes aren't what this fix expects: the Store row stays");
+                return false;
+            }
+        }
+    }
+    g_view = reinterpret_cast<ViewFn>(g_base + kViewFn);
+    g_container = reinterpret_cast<ContainerFn>(g_base + kContainerFn);
+    g_page = 0;
+    g_checkAt = 0;
+    g_checked = false;
+    g_tries = 0;
+    g_logged = 0;
+    g_running.store(true);
+    g_hook = vf::hook(HS_ID, kEnterFn, reinterpret_cast<void*>(&enterDetour), reinterpret_cast<void**>(&g_enterReal),
+                      kEnterHead, sizeof(kEnterHead));
+    if (!vise_handle_valid(g_hook)) {
+        g_running.store(false);
+        return false;
+    }
+    LOG("pause menu hooked: the Store row is removed each time the menu opens");
+    return true;
 }
 
 void stop() {
-    g_stop.store(true);
-    for (int i = 0; i < 200 && g_busy.load(); ++i) Sleep(10);  // the search reads only; let it finish
+    g_running.store(false);
+    vf::unhook(g_hook);
+    for (int i = 0; i < 200 && (g_inside.load() || g_busy.load()); ++i) Sleep(5);
+    // A removed row comes back the next time the game builds the sidebar (the next menu opening).
 }
 
 }  // namespace
@@ -231,11 +410,11 @@ void stop() {
 VF_FIX(HideStore) = {
     HS_ID,
     "Hide Store",
-    "Not finished: finds the pause menu's Store row and logs it, without changing the menu yet.",
-    "0.0.1",
-    false,
+    "Removes the Store button from the pause menu.",
+    "0.2.0",
+    true,
     nullptr,
     hs::start,
-    hs::tick,
+    nullptr,
     hs::stop,
 };

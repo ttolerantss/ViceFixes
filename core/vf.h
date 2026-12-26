@@ -22,6 +22,9 @@ bool hasCapability(const char* name);  // query_capability(name) is 1
 void log(const char* tag, const char* fmt, ...);
 void debug(const char* tag, const char* fmt, ...);  // only with DebugLog=1
 bool debugOn();
+// Set by Prone while the player is lying down or getting down/up, so other fixes leave the player's speed alone.
+void setPlayerProne(bool on);
+bool playerProne();
 
 // ---- settings ------------------------------------------------------------------------------------------------------
 // The plugin's ini. Each fix has its own [<Id>] section. Values are read when asked, so call these once at start.

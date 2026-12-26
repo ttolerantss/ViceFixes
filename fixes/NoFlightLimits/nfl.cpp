@@ -1,20 +1,21 @@
-// No Flight Limits: takes away the height limit for aircraft and the game's map edge.
+// No Flight Limits: takes away the height limit for aircraft and the game's map limit.
 //
-// Height: both of the game's flight models (rotor and wing) ask one small function for an extra downward force each
-// physics step. That force grows as the aircraft gets near 2700 m (the game's world ceiling), so climbing gets harder
-// and harder. The fix makes that function always answer "no force" (a 1-byte patch, put back by stop()).
-//
-// Map edge: the game keeps one box for "the world the player may be in" (X and Y from the player tunables, -10000..10000
-// by default). Outside it, a vehicle is pushed back towards the middle and a swimming player dies after a timer. The fix
-// widens that box (and the tunables it's built from) to just inside the engine's own world size, and switches off the
-// swimming check. These are data writes, made again whenever the game changes them back, and undone by stop().
-//
-// See NOTES.md for where every address comes from.
+// The method (four code/data patches and one held value, with their addresses and bytes for build 1.0.2.1) is ported
+// from ViceUnbound (MIT, see THIRD_PARTY_NOTICES.txt and NOTES.md):
+//   - the air density table (heights 0, 800, 2000 m; densities 1, 1, 0) scales every aerodynamic force, so nothing
+//     flies above 2000 m: its last density becomes 1;
+//   - the engine-power drain above the ceiling asks a getter how far above it the aircraft is: that getter always
+//     answers 0;
+//   - the game's own ceiling override object (read by the engine cut and the minimap altimeter) is held at 100000 m;
+//   - the entity update deletes anything at or above 5400 m: that height becomes 100000 m;
+//   - far from the map, one "out of bounds" state drives every penalty (taking aircraft away from pilots and the rest):
+//     it is always given 0.
+// Every byte is checked first (already-patched bytes from an earlier load are accepted), and stop() puts all of it back.
 #include <windows.h>
 
-#include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <initializer_list>
 
 #include "vf.h"
 
@@ -26,225 +27,189 @@ namespace nfl {
 namespace {
 
 // ---- build 1.0.2.1 addresses (RVAs) ----------------------------------------------------------------------------------
-// The aircraft height push: f(out, climb, z, heightAboveGround). At +0x08: `vxorps; vucomiss xmm3,xmm0; ja +1; ret`.
-// The patch turns `ja +1` into `ja +0` (one byte, so it's written in one go): either way the next instruction is that
-// `ret`, so the function always returns with its output zeroed.
-constexpr uint64_t kCeilingFn = 0x02C9190;
-constexpr uint64_t kCeilingCheckAt = kCeilingFn + 0x08;
-constexpr uint8_t kCeilingCheck[] = {0xC5, 0xF8, 0x57, 0xC0, 0xC5, 0xF8, 0x2E, 0xD8, 0x77, 0x01, 0xC3};
-constexpr uint64_t kCeilingPatchAt = kCeilingFn + 0x11;  // the jump distance of that `ja`
-constexpr uint8_t kCeilingOld[] = {0x01};
-constexpr uint8_t kCeilingNew[] = {0x00};
+// Air density table: 3 heights then 3 densities (floats). The last density is the one changed.
+constexpr uint64_t kAirTable = 0x0651C2A0;
+constexpr float kAirHead[5] = {0.f, 800.f, 2000.f, 1.f, 1.f};
+constexpr uint64_t kAirTopDensity = kAirTable + 5 * sizeof(float);
 
-// The player world limits.
-constexpr uint64_t kTunables = 0x0A9AD760;           // CPlayerInfo tunables (static, size 0xA50)
-constexpr uint64_t kTunedLimits = kTunables + 0x328;  // MaxWorldLimitsPlayerX, ...Y, MinWorldLimitsPlayerX, ...Y (floats)
-constexpr uint64_t kGuardWorld = kTunables + 0x3A8;   // GuardWorldExtents (bool): the swimming-outside-the-limits check
-constexpr uint64_t kLimitsMin = 0x09E24F30;           // (minX, minY, minZ, minX), 16-byte aligned
-constexpr uint64_t kLimitsMax = 0x09E24F40;           // (maxX, maxY, maxZ, maxX)
-constexpr uint64_t kLimitsBuilt = 0x09E24F50;         // byte: 1 once the box has been built from the tunables
+// "How far above the ceiling" getter: `test rcx,rcx; je +0A; cmp byte [rcx+30],2; je ...`. Its first je becomes jmp.
+constexpr uint64_t kAboveCeilingFn = 0x0018F650;
+constexpr uint8_t kAboveCeilingHead[15] = {0x48, 0x85, 0xC9, 0x74, 0x0A, 0x80, 0x79, 0x30,
+                                           0x02, 0x0F, 0x84, 0x11, 0x00, 0x00, 0x00};
+constexpr uint64_t kAboveCeilingJump = kAboveCeilingFn + 3;
+constexpr uint8_t kOpJe = 0x74, kOpJmp = 0xEB;
 
-// Code that reads those, checked byte for byte before anything is written: if any differ, this isn't the code we
-// studied and the map part stays off.
-struct Anchor {
+// The ceiling override: a global pointer to an object with a flags byte (bit 0x02 = override on) and a float height.
+// Checked through the code that reads it: `mov r14,[global]` and `test byte [r14+452h],2`.
+constexpr uint64_t kCeilingReadAt = 0x00B84932;
+constexpr uint8_t kCeilingRead[7] = {0x4C, 0x8B, 0x35, 0x27, 0x79, 0x97, 0x06};
+constexpr uint64_t kCeilingTestAt = 0x00B84B38;
+constexpr uint8_t kCeilingTest[8] = {0x41, 0xF6, 0x86, 0x52, 0x04, 0x00, 0x00, 0x02};
+constexpr uint64_t kCeilingGlobal = 0x074FC260;
+constexpr size_t kCeilingFlags = 0x452, kCeilingHeight = 0x45C;
+constexpr uint8_t kCeilingOn = 0x02;
+
+// The entity-update height cutoff (5400 m), read only by `vmovss xmm2,[cutoff]` at +0037523D.
+constexpr uint64_t kCutoff = 0x06161B44;
+constexpr uint64_t kCutoffReadAt = 0x0037523D;
+constexpr uint8_t kCutoffRead[8] = {0xC5, 0xFA, 0x10, 0x15, 0xFF, 0xC8, 0xDE, 0x05};
+constexpr float kStockCutoff = 5400.f;
+
+// The one write of the "out of bounds" state: `mov edi,ecx` becomes `xor edi,edi`. Checked with the 9 bytes before it.
+constexpr uint64_t kBoundsWrite = 0x05BB0566;
+constexpr uint8_t kBoundsLead[9] = {0x48, 0x85, 0xF6, 0x74, 0x2E, 0x48, 0x83, 0xC6, 0x08};
+constexpr uint8_t kBoundsStock[2] = {0x89, 0xCF};  // mov edi, ecx
+constexpr uint8_t kBoundsZero[2] = {0x31, 0xFF};   // xor edi, edi
+
+constexpr float kNoLimit = 100000.f;  // the new ceiling and cutoff height
+constexpr double kHoldEvery = 0.5;    // seconds between checks of the ceiling override
+
+// ---- patches ---------------------------------------------------------------------------------------------------------
+// A small write whose stock and patched bytes are both known, so an earlier load's leftovers are fine and stop() always
+// writes the stock bytes back.
+struct Swap {
     uint64_t at;
-    uint8_t bytes[9];
+    uint8_t stock[4];
+    uint8_t ours[4];
     size_t n;
     const char* what;
+    bool on;
+
+    // 1 = stock, 2 = already ours, 0 = neither
+    int state() const {
+        uint8_t now[4] = {};
+        if (!vf::readMem(vf::rva(at), now, n)) return 0;
+        if (!memcmp(now, stock, n)) return 1;
+        if (!memcmp(now, ours, n)) return 2;
+        return 0;
+    }
+    bool apply() {
+        on = vf::writeMem(vf::rva(at), ours, n);
+        return on;
+    }
+    void undo() {
+        if (on) vf::writeMem(vf::rva(at), stock, n);
+        on = false;
+    }
 };
-constexpr Anchor kMapAnchors[] = {
-    // cmp byte ptr [GuardWorldExtents], 1   (is the player outside the limits?)
-    {0x097D0D5, {0x80, 0x3D, 0x2C, 0x0A, 0x03, 0x0A, 0x01}, 7, "the outside-the-limits test"},
-    // vmovaps xmm1, [limits min] / vcmpleps xmm0, xmm0, [limits max]
-    {0x097D0FD, {0xC5, 0xF8, 0x28, 0x0D, 0x2B, 0x7E, 0x4A, 0x09}, 8, "the outside-the-limits test (min)"},
-    {0x097D10A, {0xC5, 0xF8, 0xC2, 0x05, 0x2D, 0x7E, 0x4A, 0x09, 0x02}, 9, "the outside-the-limits test (max)"},
-    // the vehicle push-back: vmovaps xmm7, [limits min] / vmovaps xmm10, [limits max]
-    {0x2839F54, {0xC5, 0xF8, 0x28, 0x3D, 0xD4, 0xAF, 0x5E, 0x07}, 8, "the push-back (min)"},
-    {0x2839F5C, {0xC5, 0x78, 0x28, 0x15, 0xDC, 0xAF, 0x5E, 0x07}, 8, "the push-back (max)"},
-    // building the box: vmovups xmm0, [MaxWorldLimitsPlayerX] / vmovups xmm1, [MinWorldLimitsPlayerX]
-    {0x2838B40, {0xC5, 0xF8, 0x10, 0x05, 0x40, 0x4F, 0x17, 0x08}, 8, "the box builder (max)"},
-    {0x2838B48, {0xC5, 0xF8, 0x10, 0x0D, 0x40, 0x4F, 0x17, 0x08}, 8, "the box builder (min)"},
-};
 
-// The new X/Y half-size of the box. The engine's own world is +-32768 (it checks that in many places); this stays just
-// inside it, so the game's push-back still works as a last guard at the very edge of what the engine can handle.
-constexpr float kWide = 32000.0f;
-
-constexpr uint64_t kGetEntityCoords = 0x6C660BB25792A0F9ull;  // GET_ENTITY_COORDS(entity, alive) -> vector
-
-// ---- state ---------------------------------------------------------------------------------------------------------
-struct Config {
-    bool noAltitude = true;
-    bool noMapEdge = true;
-};
-Config g_cfg;
-
-vf::Patch g_ceiling;
-bool g_mapOn = false;
-
-bool g_tunedSaved = false;
-float g_tunedOrig[4] = {};
-uint8_t g_guardOrig = 1;
-bool g_boxSaved = false;
-float g_boxMinOrig[4] = {}, g_boxMaxOrig[4] = {};
-int g_rewrites = 0;       // how often the game put a value back (for the log)
-double g_logClock = 0;    // debug position line
-bool g_toldOutside = false;
-
-void* at(uint64_t rva) { return vf::rva(rva); }
-
-bool readFloats(uint64_t rva, float* out, int n) { return vf::readMem(at(rva), out, size_t(n) * sizeof(float)); }
-
-bool sane(float v) { return std::isfinite(v) && std::fabs(v) <= 1.0e6f; }
-
-// A box from the game is believable: finite, not huge, min below max on X and Y, and lane 3 repeats X.
-bool saneBox(const float* mn, const float* mx) {
-    for (int i = 0; i < 4; ++i)
-        if (!sane(mn[i]) || !sane(mx[i])) return false;
-    return mn[0] < mx[0] && mn[1] < mx[1] && mn[2] < mx[2] && mn[3] == mn[0] && mx[3] == mx[0];
+template <class T>
+void bytesOf(const T& v, uint8_t* out) {
+    memcpy(out, &v, sizeof(T));
 }
 
-// Writes n floats only if they differ. True if they're right afterwards.
-bool hold(uint64_t rva, const float* want, int n, bool* wrote) {
-    float now[4];
-    if (n > 4 || !readFloats(rva, now, n)) return false;
-    if (memcmp(now, want, size_t(n) * sizeof(float)) == 0) return true;
-    if (!vf::writeMem(at(rva), want, size_t(n) * sizeof(float))) return false;
-    if (wrote) *wrote = true;
-    return true;
+Swap g_air{}, g_above{}, g_cutoff{}, g_bounds{};
+
+void setUpSwaps() {
+    g_air = Swap{kAirTopDensity, {}, {}, sizeof(float), "the air density table", false};
+    bytesOf(0.f, g_air.stock);
+    bytesOf(1.f, g_air.ours);
+    g_above = Swap{kAboveCeilingJump, {kOpJe}, {kOpJmp}, 1, "the above-the-ceiling getter", false};
+    g_cutoff = Swap{kCutoff, {}, {}, sizeof(float), "the entity height cutoff", false};
+    bytesOf(kStockCutoff, g_cutoff.stock);
+    bytesOf(kNoLimit, g_cutoff.ours);
+    g_bounds = Swap{kBoundsWrite, {kBoundsStock[0], kBoundsStock[1]}, {kBoundsZero[0], kBoundsZero[1]}, 2,
+                    "the out-of-bounds state", false};
 }
 
-// ---- height --------------------------------------------------------------------------------------------------------
-bool startAltitude() {
-    if (!vf::bytesAre(kCeilingCheckAt, kCeilingCheck, sizeof(kCeilingCheck))) {
-        LOG("the aircraft height code isn't what this fix expects (+%08llX): the height limit stays",
-            (unsigned long long)kCeilingCheckAt);
+// ---- the ceiling override --------------------------------------------------------------------------------------------
+uint8_t* g_ceilObj = nullptr;  // the object we hold, null: none yet
+bool g_ceilHadOverride = false;
+float g_ceilHadHeight = 0.f;
+double g_holdClock = 0;
+
+void holdCeiling() {
+    uint8_t* obj = nullptr;
+    if (!vf::readMem(vf::rva(kCeilingGlobal), &obj, sizeof(obj)) || !obj) return;
+    uint8_t flags = 0;
+    float height = 0.f;
+    if (!vf::readMem(obj + kCeilingFlags, &flags, 1) || !vf::readMem(obj + kCeilingHeight, &height, sizeof(height)))
+        return;
+    if (obj != g_ceilObj) {
+        // A new object (a new session, or the first look). If it already holds our height, an earlier load left it.
+        const bool leftByUs = height == kNoLimit;
+        g_ceilObj = obj;
+        g_ceilHadOverride = !leftByUs && (flags & kCeilingOn);
+        g_ceilHadHeight = leftByUs ? 0.f : height;
+        DEBUG("ceiling override object found (game override %s, %.0f m)", g_ceilHadOverride ? "on" : "off",
+              g_ceilHadHeight);
+    }
+    if (height != kNoLimit) vf::writeMem(obj + kCeilingHeight, &kNoLimit, sizeof(kNoLimit));
+    if (!(flags & kCeilingOn)) {
+        const uint8_t on = uint8_t(flags | kCeilingOn);
+        vf::writeMem(obj + kCeilingFlags, &on, 1);
+    }
+}
+
+void releaseCeiling() {
+    if (!g_ceilObj) return;
+    uint8_t* obj = nullptr;
+    uint8_t flags = 0;
+    // Only if the game still uses the same object.
+    if (vf::readMem(vf::rva(kCeilingGlobal), &obj, sizeof(obj)) && obj == g_ceilObj &&
+        vf::readMem(obj + kCeilingFlags, &flags, 1)) {
+        vf::writeMem(obj + kCeilingHeight, &g_ceilHadHeight, sizeof(g_ceilHadHeight));
+        const uint8_t back = uint8_t(g_ceilHadOverride ? (flags | kCeilingOn) : (flags & ~kCeilingOn));
+        vf::writeMem(obj + kCeilingFlags, &back, 1);
+    }
+    g_ceilObj = nullptr;
+}
+
+// ---- checks ------------------------------------------------------------------------------------------------------------
+bool heightCodeKnown() {
+    float air[5] = {};
+    uint8_t above[sizeof(kAboveCeilingHead)] = {};
+    if (!vf::readMem(vf::rva(kAirTable), air, sizeof(air)) || memcmp(air, kAirHead, sizeof(air)) != 0) {
+        LOG("the air density table isn't what this fix expects: the height limit stays");
         return false;
     }
-    if (!g_ceiling.apply(kCeilingPatchAt, kCeilingNew, sizeof(kCeilingNew), kCeilingOld)) {
-        LOG("couldn't patch the aircraft height code (+%08llX): the height limit stays", (unsigned long long)kCeilingPatchAt);
+    if (!vf::readMem(vf::rva(kAboveCeilingFn), above, sizeof(above))) return false;
+    if (above[3] == kOpJmp) above[3] = kOpJe;
+    if (memcmp(above, kAboveCeilingHead, sizeof(above)) != 0) {
+        LOG("the above-the-ceiling getter isn't what this fix expects: the height limit stays");
         return false;
     }
-    LOG("aircraft height limit off (no extra downward push near 2700 m)");
-    return true;
-}
-
-// ---- map edge ------------------------------------------------------------------------------------------------------
-bool startMapEdge() {
-    for (const Anchor& a : kMapAnchors) {
-        if (!vf::bytesAre(a.at, a.bytes, a.n)) {
-            LOG("%s at +%08llX isn't what this fix expects: the map edge stays", a.what, (unsigned long long)a.at);
+    if (!vf::bytesAre(kCeilingReadAt, kCeilingRead, sizeof(kCeilingRead)) ||
+        !vf::bytesAre(kCeilingTestAt, kCeilingTest, sizeof(kCeilingTest))) {
+        LOG("the ceiling override code isn't what this fix expects: the height limit stays");
+        return false;
+    }
+    if (!vf::bytesAre(kCutoffReadAt, kCutoffRead, sizeof(kCutoffRead))) {
+        LOG("the entity height cutoff code isn't what this fix expects: the height limit stays");
+        return false;
+    }
+    for (const Swap* s : {&g_air, &g_above, &g_cutoff})
+        if (!s->state()) {
+            LOG("%s holds an unexpected value: the height limit stays", s->what);
             return false;
         }
-    }
-    float tuned[4];
-    uint8_t guard = 0xFF;
-    if (!readFloats(kTunedLimits, tuned, 4) || !vf::readMem(at(kGuardWorld), &guard, 1)) {
-        LOG("couldn't read the player world limits: the map edge stays");
-        return false;
-    }
-    if (!sane(tuned[0]) || !sane(tuned[1]) || !sane(tuned[2]) || !sane(tuned[3]) || !(tuned[2] < tuned[0]) ||
-        !(tuned[3] < tuned[1]) || guard > 1) {
-        LOG("the player world limits look wrong (max %.1f,%.1f min %.1f,%.1f guard %u): the map edge stays", tuned[0],
-            tuned[1], tuned[2], tuned[3], unsigned(guard));
-        return false;
-    }
-    memcpy(g_tunedOrig, tuned, sizeof(tuned));
-    g_guardOrig = guard;
-    g_tunedSaved = true;
-    g_boxSaved = false;
-    LOG("the game's map limits: X %.0f..%.0f, Y %.0f..%.0f (swimming check %s); widening to +-%.0f", tuned[2], tuned[0],
-        tuned[3], tuned[1], guard ? "on" : "off", kWide);
     return true;
 }
 
-void tickMapEdge() {
-    bool wrote = false;
-    const float tuned[4] = {kWide, kWide, -kWide, -kWide};
-    if (!hold(kTunedLimits, tuned, 4, &wrote)) return;
-    const uint8_t off = 0;
-    uint8_t guard = 1;
-    if (vf::readMem(at(kGuardWorld), &guard, 1) && guard != 0 && vf::writeMem(at(kGuardWorld), &off, 1)) wrote = true;
-
-    uint8_t built = 0;
-    if (!vf::readMem(at(kLimitsBuilt), &built, 1) || built != 1) return;  // the box isn't built yet: it'll use our tunables
-    float mn[4], mx[4];
-    if (!readFloats(kLimitsMin, mn, 4) || !readFloats(kLimitsMax, mx, 4)) return;
-    if (!g_boxSaved) {
-        if (!saneBox(mn, mx)) {
-            LOG("the game's world-limit box looks wrong (%.1f,%.1f,%.1f .. %.1f,%.1f,%.1f): left alone", mn[0], mn[1], mn[2],
-                mx[0], mx[1], mx[2]);
-            // Put the tunables back too and stop: something here isn't what this fix was written for.
-            vf::writeMem(at(kTunedLimits), g_tunedOrig, sizeof(g_tunedOrig));
-            vf::writeMem(at(kGuardWorld), &g_guardOrig, 1);
-            g_tunedSaved = false;
-            g_mapOn = false;
-            return;
-        }
-        memcpy(g_boxMinOrig, mn, sizeof(mn));
-        memcpy(g_boxMaxOrig, mx, sizeof(mx));
-        g_boxSaved = true;
-        DEBUG("world-limit box was X %.0f..%.0f Y %.0f..%.0f Z %.0f..%.0f", mn[0], mx[0], mn[1], mx[1], mn[2], mx[2]);
+bool boundsCodeKnown() {
+    if (!vf::bytesAre(kBoundsWrite - sizeof(kBoundsLead), kBoundsLead, sizeof(kBoundsLead)) || !g_bounds.state()) {
+        LOG("the out-of-bounds code isn't what this fix expects: the map limit stays");
+        return false;
     }
-    // X, Y and the X copy in lane 3 go wide; Z (lane 2) is kept as the game has it.
-    const float wantMin[4] = {-kWide, -kWide, mn[2], -kWide};
-    const float wantMax[4] = {kWide, kWide, mx[2], kWide};
-    hold(kLimitsMin, wantMin, 4, &wrote);
-    hold(kLimitsMax, wantMax, 4, &wrote);
-    if (wrote) {
-        ++g_rewrites;
-        if (g_rewrites <= 3)
-            LOG("map limits widened%s", g_rewrites > 1 ? " again (the game had set them back)" : "");
-        else
-            DEBUG("map limits widened again (%d times)", g_rewrites);
-    }
+    return true;
 }
 
-void stopMapEdge() {
-    if (g_tunedSaved) {
-        vf::writeMem(at(kTunedLimits), g_tunedOrig, sizeof(g_tunedOrig));
-        vf::writeMem(at(kGuardWorld), &g_guardOrig, 1);
-    }
-    if (g_boxSaved && saneBox(g_boxMinOrig, g_boxMaxOrig)) {
-        vf::writeMem(at(kLimitsMin), g_boxMinOrig, sizeof(g_boxMinOrig));
-        vf::writeMem(at(kLimitsMax), g_boxMaxOrig, sizeof(g_boxMaxOrig));
-    }
-    g_tunedSaved = false;
-    g_boxSaved = false;
+// ---- the fix -----------------------------------------------------------------------------------------------------------
+bool g_heightOn = false;
+
+void undoAll() {
+    g_air.undo();
+    g_above.undo();
+    g_cutoff.undo();
+    g_bounds.undo();
+    releaseCeiling();
+    g_heightOn = false;
 }
 
-// Debug only: where the player is, every 5 s, and once when past the game's old limits.
-void tickLog(double dt) {
-    if (!vf::debugOn() && g_toldOutside) return;
-    g_logClock += dt > 0 ? dt : 0;
-    if (g_logClock < 5.0) return;
-    g_logClock = 0;
-    const vf::Entity ped = vf::playerPed();
-    if (!ped.valid()) return;
-    const vf::Entity veh = vf::vehicleOf(ped);
-    vf::Native n;
-    n.arg(veh.valid() ? veh : ped).arg(false);
-    if (!n.call(kGetEntityCoords) || n.c.return_count < 2) return;
-    float x, y, z;
-    const uint64_t r0 = n.ret(0), r1 = n.ret(1);
-    const uint32_t xb = uint32_t(r0), yb = uint32_t(r0 >> 32), zb = uint32_t(r1);
-    memcpy(&x, &xb, 4);
-    memcpy(&y, &yb, 4);
-    memcpy(&z, &zb, 4);
-    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
-    DEBUG("%s at %.0f, %.0f, height %.0f", veh.valid() ? "vehicle" : "player", x, y, z);
-    if (g_tunedSaved && !g_toldOutside &&
-        (x > g_tunedOrig[0] || y > g_tunedOrig[1] || x < g_tunedOrig[2] || y < g_tunedOrig[3])) {
-        g_toldOutside = true;
-        LOG("past the game's old map limit (%.0f, %.0f): nothing should push you back now", x, y);
-    }
-}
-
-// ---- the fix -------------------------------------------------------------------------------------------------------
 bool start() {
-    g_cfg.noAltitude = vf::iniBool(NFL_ID, "NoHeightLimit", true);
-    g_cfg.noMapEdge = vf::iniBool(NFL_ID, "NoMapLimit", true);
-    if (!g_cfg.noAltitude && !g_cfg.noMapEdge) {
+    const bool wantHeight = vf::iniBool(NFL_ID, "NoHeightLimit", true);
+    const bool wantMap = vf::iniBool(NFL_ID, "NoMapLimit", true);
+    if (!wantHeight && !wantMap) {
         LOG("both NoHeightLimit and NoMapLimit are 0: nothing to do");
         return false;
     }
@@ -252,29 +217,38 @@ bool start() {
         LOG("not game build 1.0.2.1: off");
         return false;
     }
-    const bool alt = g_cfg.noAltitude && startAltitude();
-    g_mapOn = g_cfg.noMapEdge && startMapEdge();
-    g_rewrites = 0;
-    g_logClock = 0;
-    g_toldOutside = false;
-    if (!alt && !g_mapOn) {
-        g_ceiling.restore();
-        return false;
+    setUpSwaps();
+    g_ceilObj = nullptr;
+    g_holdClock = kHoldEvery;  // look at the ceiling override on the first tick
+
+    bool map = false;
+    if (wantHeight && heightCodeKnown()) {
+        g_heightOn = g_air.apply() && g_above.apply() && g_cutoff.apply();
+        if (!g_heightOn) {
+            LOG("couldn't write the height patches: the height limit stays");
+            g_air.undo();
+            g_above.undo();
+            g_cutoff.undo();
+        }
     }
-    if (g_mapOn) tickMapEdge();
+    if (wantMap && boundsCodeKnown()) {
+        map = g_bounds.apply();
+        if (!map) LOG("couldn't write the out-of-bounds patch: the map limit stays");
+    }
+    if (!g_heightOn && !map) return false;
+    LOG("%s%s%s", g_heightOn ? "no altitude limit" : "", g_heightOn && map ? ", " : "", map ? "no map limit" : "");
     return true;
 }
 
 void tick(double dt) {
-    if (g_mapOn) tickMapEdge();
-    tickLog(dt);
+    if (!g_heightOn) return;
+    g_holdClock += dt > 0 ? dt : 0;
+    if (g_holdClock < kHoldEvery) return;
+    g_holdClock = 0;
+    holdCeiling();
 }
 
-void stop() {
-    g_ceiling.restore();
-    stopMapEdge();
-    g_mapOn = false;
-}
+void stop() { undoAll(); }
 
 }  // namespace
 }  // namespace nfl
@@ -282,12 +256,13 @@ void stop() {
 VF_FIX(NoFlightLimits) = {
     NFL_ID,
     "No Flight Limits",
-    "No height limit for planes and helicopters, and no map edge pushing you back. Save first: far out the game can crash.",
-    "0.1.0",
+    "No altitude limit for planes and helicopters, and no map limit. Save first: far out the game can crash.",
+    "0.2.0",
     true,
-    "; Planes and helicopters are no longer pushed down as they climb towards 2700 m. 1 = on, 0 = off.\r\n"
+    "; Planes and helicopters keep their lift and engine power at any height, and don't vanish above 5400 m.\r\n"
+    "; 1 = on, 0 = off.\r\n"
     "NoHeightLimit=1\r\n"
-    "; The map edge no longer pushes vehicles back or drowns you for swimming out (up to the engine's own edge, 32000 m).\r\n"
+    "; Far from the map the game no longer takes your aircraft away or applies other out-of-bounds penalties.\r\n"
     "; Far outside the map the game can crash: save first. 1 = on, 0 = off.\r\n"
     "NoMapLimit=1\r\n",
     nfl::start,

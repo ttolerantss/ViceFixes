@@ -1,215 +1,225 @@
 # Prone
 
-Hold crouch to lie down. Crawl with the normal movement controls. Press crouch to get back to a crouch, or jump to
-stand up. Everything you see (the get-down and get-up animations, crawling, fast crawling) is the game's own prone
-stance. The fix only asks for that stance and handles the buttons.
+Hold crouch to lie down. Crawl with the normal movement controls (the run button gives the fast crawl). While prone,
+press crouch to get up into a crouch, or jump to stand up. Aim, shoot and reload while lying down. Getting down and
+getting up use the game's own prone transition clips, picked by how fast you're moving, so you can drop from a walk or a
+run and come up straight into a walk or a run.
 
-Version 0.1.1.
+Version 0.2.0.
 
-**First in-game test (0.1.0):** `IS_CONTROL_PRESSED(0, INPUT_DUCK)` read "down" for only 40–55 ms however long crouch
-was held, so the 0.35 s hold was never reached. The game's crouch toggles a moment later (0.3–0.8 s), which suggests
-the action is a tap. 0.1.1 also reads the keys directly (`CrouchKey=Ctrl`, `JumpKey=Space`, matching VODKA's
-`bindings.ini`: `LS = Ctrl`, `X = Space`) and L3 / X on an XInput controller (`PadButtons=1`), only while the game
-window is in front. The log line `crouch down (control C, key/pad K)` shows which source saw the press.
+Method learned from ProneRestored-VI (GPL-3.0); no code copied. That mod works in game; 0.1.x of this fix didn't (see
+"Why 0.1.x failed"). 0.2.0 is a rewrite in our own code from the facts below.
+
+## Why 0.1.x failed
+
+0.1.x timed a hold of `IS_CONTROL_PRESSED(0, INPUT_DUCK)`. In game that control reads "down" for only about 50 ms per
+press, however long crouch is held, so the hold never finished. It also asked for the stance with `_SET_PED_MODE_TYPE`,
+which goes through the game's stance gates. 0.2.0 does what the working mod does: it lets the **game's own crouch-hold
+prompt** (the one that normally starts Rest) time the hold, and it writes the stance itself.
 
 ## How it works
 
-GTA VI has a full prone stance that story missions never give the player. The locomotion component of every ped
-(the VISE ECS reference calls it `CPedECS_C2C`, getter `0x04D9F7C0`) holds a **ped mode**: `+0x14` is the current
-mode and `+0x18` the requested one. Mode 0 is standing, 1 is crouching and **2 is prone**. When the game picks a
-locomotion motion state, mode 2 gives the prone states:
+### Lying down: the game's crouch-hold prompt
 
-| Mode | Idle | Walk | Run / sprint |
+Holding crouch normally shows a "Rest" prompt; when the hold finishes, the game runs one small handler, entry 63 of
+the function table at `+0x064CA9D0` (`+0x036FC360`, `mov byte [x], 1 ; ret`). The fix points that entry at a stub of
+its own that only sets a flag. The game never rests; the next tick sees the flag and lies the player down. The game
+still decides when the prompt shows.
+
+The prompt has conditions that suit resting, not prone. Before it shows, `+0x00CAE4E0` asks:
+
+- `+0x00CAE6B0` "standing still?" (called from `+0x00CAE4EF`) and `+0x00B8DE00` "starting or stopping?" (called from
+  `+0x00CAE4FC`): each call goes to a stub that calls the game's function, then answers yes while lying down is
+  possible.
+- `+0x00CAEA30`, a long list of reasons to say no. Two are changed: "on a prop or a car" (`jb` at `+0x00CAEBEA`, nopped)
+  and "player state isn't 0" (the call at `+0x00CAEA36` to `+0x0048DEF0`): state 5 (running, read at `+0x0A94542C`) is
+  let through while lying down is possible, every other state still goes to the game. Jumping still blocks it through
+  a different exit (`+0x00CAEABF`), left alone.
+- The prompt's own "can show" check (`+0x02043010`) tests a "can rest on this spot" flag; the `jne` at `+0x02043070` is
+  nopped so tables and car roofs work.
+
+The prompt's label: where the game resolves label `0x36118290` ("Rest") at `+0x00C3F49E`, a stub hands it the word
+"Prone" instead.
+
+"Lying down is possible" (`mayLieDown`, set every tick) = not prone, no transition playing, not in a vehicle, not
+swimming, falling or ragdolling.
+
+### The stance
+
+The player's locomotion component (ped handle -> ped through `+0x0526E340`; ped `+0x9C` id -> component through
+`+0x04D9F7C0`) holds the stance in two slots at `+0x14` / `+0x18` (0 stand, 1 crouch, 2 prone) and the live slot in bit 0
+of the byte at `+0x40`. Writing both slots and then calling `+0x05C193F0` (ped, gait 1 idle / 2 walk / 4 run, blend)
+asks for the locomotion state of that stance and gait, which is what the game's own stance change does. Writing the
+slots alone does nothing.
+
+| Stance | Idle | Walk | Run |
 |---|---|---|---|
-| 0 | `MotionState_Idle` 0x9072A713 | `MotionState_Walk` 0xD827C3DB | `MotionState_Run` 0xFFF7E7A4 / `_Sprint` 0xBD8817DB |
-| 1 | `MotionState_Crouch_Idle` 0x43FB099E | `MotionState_Crouch_Walk` 0x08C31A98 | `MotionState_Crouch_Run` 0x3593CF09 |
-| 2 | `MotionState_Prone_Idle` 0x67F65CA9 | `MotionState_Prone_Walk` 0x86C9EB50 | `MotionState_Prone_Run` 0xAE5197DB |
+| 0 | `MotionState_Idle` 0x9072A713 | `_Walk` 0xD827C3DB | `_Run` 0xFFF7E7A4 |
+| 1 | `MotionState_Crouch_Idle` 0x43FB099E | `_Crouch_Walk` 0x08C31A98 | `_Crouch_Run` 0x3593CF09 |
+| 2 | `MotionState_Prone_Idle` 0x67F65CA9 | `_Prone_Walk` 0x86C9EB50 | `_Prone_Run` 0xAE5197DB |
 
-Proof: function `0x02006E50` returns 0x43FB099E for mode 1, 0x67F65CA9 for mode 2 and 0x9072A713 otherwise, each
-followed by a per-gait table (`0x063D8E0C`, `0x063D8E1C`, `0x063D8E2C`). Function `0x05C193F0` picks crouch / prone /
-standing states for each gait the same way (prone run 0xAE5197DB for both run and sprint, so sprinting while prone gives
-the fast crawl). Function `0x009C4EF0` gives the prone states the same gait numbers as crouch (idle 1, walk 2, run 4).
-The three prone hashes are also in the motion state validators `0x00213AC0` and `0x00E487A0` and in the motion state
-table in `.rdata` around `0x061F0330`. The names are ours, checked by joaat: they hash to exactly the values in the
-code. This is the "dormant prone" the brief asked about. It is a full stance, not just loose clips.
+If that call can't be made, `FORCE_PED_MOTION_STATE` with the target state is the fallback.
 
-The game's prone clip dictionaries (names from the DurtyFree data dumps, `animDicts.json`) match this:
-`gameplay@locomotion@male_generic@normal@prone` with `@idle`, `@walk`, `@walk@180`, `@walk@lateral`,
-`@walk_backwards`, and the transitions `@transition@on_foot_to_prone`, `walk_to_prone_walk`, `run_to_prone_run`,
-`crouch_to_prone`, `crouch_walk_to_prone_walk`, `crouch_run_to_prone_run`, `prone_to_on_foot`, `prone_walk_to_walk`,
-`prone_run_to_run`, `prone_to_crouch`, `prone_walk_to_crouch_walk`, `prone_run_to_crouch_run`. That's one get-down and
-one get-up for each speed (still / walking / running) and each stance, which is what the brief wants. The fix doesn't
-play these clips itself. It relies on the game choosing the right one for the current gait.
+**Hold.** Every stance change goes through `+0x00A00F00` (component, stance, ...). Without its own prone aim the game
+asks for crouch there as soon as the player aims. A stub at its entry drops any stance other than 2 for the player's
+component while the fix has the player prone. Our own get-ups write the slots directly, so they aren't affected.
 
-**The two natives that do the work:**
+**Settle.** Once a get-down is over, the stance record is set to the game's settled form, slots 2 / 2 and live slot 0.
+Until then one slot still holds the old stance (a reload then picks the standing one) and live slot 1 raises the camera.
 
-- `_GET_PED_MODE` `0xC70D608404473FE8` (ped) -> int. The handler `0x04BCD3C0` calls `0x021455E0`, which returns
-  `[C2C + 0x14]`. Used 177 times in 73 scripts.
-- `_SET_PED_MODE_TYPE` `0xD1E1C64DF6DEA04F` (ped, mode, bool instant). The handler `0x04BDA0C0` reads the mode from
-  `+0x10` and the bool from `+0x18`, then calls `0x04BE0420`. That function rejects mode >= 5, sets the targeting flag
-  `0x8000000` for modes 1 **and 2** (a low-profile flag; clears it for 0), then calls the stance setter `0x00A00F00`.
-  Used 781 times in 121 scripts. With instant = 0 the setter only posts the request (blackboard key `0x4DCE2F16`) and
-  the game's stance update plays the transition. With instant = 1 it runs the transition check `0x0077BC60` and sets
-  the requested mode at once. Most of the game's own callers use 0. The setter's check for mode 2 (`0x0077D050`)
-  refuses when the component's flags at `+0x174` have bit 0x20 set, and it runs the same gates as crouch (`0x0077CDC0`:
-  a global "crouch allowed" switch, the weapon, the ped's state).
+### Transitions
 
-**Each frame (`tick`):**
+Dictionaries `gameplay@locomotion@male_generic@normal@prone@transition@<name>`:
 
-1. Read the player ped's mode with `_GET_PED_MODE`, then read the crouch and jump controls (`IS_CONTROL_PRESSED`)
-   before disabling anything.
-2. **Standing or crouching:** while crouch is held, time it. At `HoldTime` (0.35 s), if the player can go prone (on
-   foot, player control on, not ragdoll, falling, swimming, climbing, vaulting, jumping, getting up or dead, mode 0 or 1,
-   not faster than `MaxEnterSpeed`), send `_SET_PED_MODE_TYPE(ped, 2, InstantTransitions)`. From then on, crouch is
-   disabled (`DISABLE_CONTROL_ACTION`) every frame until it has read "up" for 4 frames, plus 0.2 s. That stops the
-   game's rest (hold crouch) and stops the release being taken as a crouch tap.
-3. **Going prone:** wait for `_GET_PED_MODE` to say 2. If it hasn't after `EnterTimeout` (2.5 s), ask once more with
-   instant = 1 (`RetryInstant`). If that fails too, log it and give up.
-4. **Prone:** if the game leaves mode 2 by itself (ragdoll, water, cutscene, entering a vehicle...) for 0.25 s, the fix
-   lets it go and goes back to idle. It never fights the game. After `MinProneTime`, a crouch press asks for mode 1
-   (crouch) and a jump press asks for mode 0 (stand). The button is swallowed until it's let go, so the game doesn't
-   also act on it. With `CrawlAnimRate` other than 1, `SET_PED_MOVE_RATE_OVERRIDE` is applied each frame while prone and
-   cleared afterwards. With `AllowAim=0`, aim and attack are disabled while prone.
-5. **Getting up:** wait for the asked mode, or any mode other than 2.
-
-`stop()` (menu toggle or unload) stands the player up if the fix had them prone, and clears the move rate override.
-
-`Method=1` sends the same stance request through `TASK_SET_CROUCH_MOVEMENT` `0x19790927DA74AB5D` (a one-shot script
-task, type 0x174, vtable `0x063BC7C0`, that calls the same setter `0x00A00F00`). `Method=2` uses
-`FORCE_PED_MOTION_STATE` with the prone motion states directly. Both are only there in case method 0 misbehaves in game.
-Method 2 doesn't change the mode, so the game may put the normal motion state straight back.
-
-## Natives used
-
-All hashes are GTA VI 1.0.2.1 script native hashes. "Handler" is the RVA of the native's handler in
-`game_scarlett_master.exe`. Cell layouts were read from the handlers with dumpbin.
-
-| Native | Hash | Handler | Cells | Source |
+| Move | Dictionary | Clip | Ends in | Speed setting |
 |---|---|---|---|---|
-| `_GET_PED_MODE` (name from openrage, "blind second reading") | 0xC70D608404473FE8 | 0x04BCD3C0 | ped -> int | openrage `natives-gta6-merged.json` + our disassembly |
-| `_SET_PED_MODE_TYPE` (openrage name, low confidence; meaning is ours) | 0xD1E1C64DF6DEA04F | 0x04BDA0C0 | ped, int, bool | same |
-| `TASK_SET_CROUCH_MOVEMENT` (Method=1) | 0x19790927DA74AB5D | 0x044C8120 | ped, int, bool | openrage + disassembly |
-| `FORCE_PED_MOTION_STATE` (Method=2) | 0xB0A8F2350D769A2F | 0x04BCA100 | ped, hash, (unread), int, bool -> bool | openrage, VISE docs (`+0x18` unread), disassembly |
-| `SET_PED_MOVE_RATE_OVERRIDE` | 0x5AF5C62EF7A407F0 | 0x04BD6370 | ped, float | openrage + disassembly |
-| `_CLEAR_PED_MOVE_RATE_OVERRIDE` | 0xA61F8F084BE6748A | 0x04BC8270 | ped | openrage |
-| `IS_CONTROL_PRESSED` | 0x6A8DA5B50C5DE432 | 0x04BCF600 | int group, hash -> bool | openrage, VISE `hud-ui-camera` shard |
-| `DISABLE_CONTROL_ACTION` | 0xF863094301664992 | 0x04BC94F0 | int group, hash, bool | openrage, VISE (vise-console uses groups 0 and 2) |
-| `PLAYER_PED_ID` (core) | 0x6471F11FF69D8A77 | | | core |
-| `DOES_ENTITY_EXIST` (core) | 0xD1F0E9882BD42914 | | | core |
-| `PLAYER_ID` | 0xBE0F39BFDF49C015 | 0x022D3120 | -> int | openrage |
-| `IS_PLAYER_CONTROL_ON` | 0xBF3072E0CFFAE89E | 0x04503000 | player | openrage |
-| `IS_PLAYER_FREE_AIMING` (trace only) | 0xB41E31626C906982 | 0x04503140 | player | openrage |
-| `IS_PED_ON_FOOT` | 0x4C80A64DFE011982 | 0x04BD1280 | ped | openrage |
-| `IS_PED_DEAD_OR_DYING` | 0x7736AFC7CCE82124 | 0x04BD0030 | ped, bool | openrage |
-| `IS_PED_RAGDOLL` | 0xA7E3A4AAB81B1688 | 0x04BD1410 | ped | openrage |
-| `IS_PED_FALLING` | 0x0E3B205C046D5EFD | 0x04BD0500 | ped | openrage |
-| `IS_PED_SWIMMING` | 0xED6A4B3D621CD89C | 0x04BD1AB0 | ped | openrage |
-| `IS_PED_CLIMBING` | 0xB74019DCAC1734B0 | 0x04BCFF40 | ped | openrage |
-| `IS_PED_VAULTING` | 0x0A8CF4A1EE838F2E | 0x04BD1CD0 | ped | openrage |
-| `IS_PED_JUMPING` | 0xFF5F4068312543A6 | 0x04BD0EA0 | ped | openrage |
-| `IS_PED_GETTING_UP` | 0x0D0FF113D58B1E2A | 0x044C0660 | ped | openrage |
-| `GET_ENTITY_SPEED` | 0x5ACC207E04945AEF | 0x03C0A900 | entity -> float | openrage + disassembly |
-| `IS_PED_SHOOTING` (trace only) | 0x32F80E5ECB9E97D7 | 0x04BD1930 | ped | openrage |
-| `IS_PED_RELOADING` (trace only) | 0x739BA6AEDB4EFF39 | 0x04BD1550 | ped | openrage |
+| down, still | `on_foot_to_prone` | `idle_transition` | prone idle | GetDownStillSpeed |
+| down, still from crouch | `crouch_to_prone` | `idle_transition` | prone idle | GetDownStillSpeed |
+| down, walking | `walk_to_prone_walk` | `transition_l` | prone walk | GetDownWalkingSpeed |
+| down, crouch-walking | `crouch_walk_to_prone_walk` | `transition_l` | prone walk | GetDownWalkingSpeed |
+| down, running | `run_to_prone_run` | `transition_l` | prone run | GetDownRunningSpeed |
+| up to standing | `prone_to_on_foot` | `idle_transition` | idle | GetUpStillSpeed |
+| up to walk | `prone_walk_to_walk` | `transition_l` | walk | GetUpWalkingSpeed |
+| up to run | `prone_run_to_run` | `transition_l` | run | GetUpRunningSpeed |
+| up to crouch | `prone_to_crouch` | `idle_transition` | crouch idle | GetUpStillSpeed |
+| up to crouch-walk | `prone_walk_to_crouch_walk` | `transition_l` | crouch walk | GetUpWalkingSpeed |
+| up to crouch-run | `prone_run_to_crouch_run` | `transition_l` | crouch run | GetUpRunningSpeed |
 
-The condition natives above were checked so none is a stub that always returns 0 (`IS_PED_DUCKING` is such a stub:
-its handler `0x04BD0190` always writes 0, so it isn't used).
+- Getting down: speed (`GET_ENTITY_SPEED`) at or above `RunTransitionAbove` (3.0) -> running; at or above
+  `WalkTransitionAbove` (0.4) -> walking; else still. "From crouch" = the stance one tick before the hold finished was 1.
+- Getting up: fast if `IS_PED_RUNNING` or `IS_PED_SPRINTING` or speed >= 1.2 m/s (crawl and fast crawl both move at
+  about 1 m/s); moving if speed >= half of `WalkTransitionAbove`.
+- The clip is played with `PLAY_ENTITY_SCRIPTED_ANIM` and a 0x90-byte parameter block filled the way the game's scripts
+  fill it: `+0x08` dict hash, `+0x0C` clip hash, `+0x10` start phase, `+0x14` rate, `+0x18` weight 1.0, `+0x20` blend in
+  (0), `+0x24` blend out 0.25, `+0x28` duration -1, `+0x40` = 1 (secondary layer, what the game uses for the player),
+  `+0x50` -1.0, the rest 0. The dictionary is requested first (`REQUEST_ANIM_DICT` / `HAS_ANIM_DICT_LOADED`, 4 s limit).
+- The stance changes in the **same tick** the clip starts, with no blend: later cuts the clip off, a blend shows the
+  target pose for a frame.
+- The clip ends when `IS_ENTITY_PLAYING_ANIM` (flags 3) is false or `GET_ENTITY_ANIM_CURRENT_TIME` >= 0.97 (after
+  0.3 s), or after 4 s. Then `STOP_ENTITY_ANIM` (blend -4, a quarter second) and `0x2DC73A2E11F7366D` (ped, unread cell,
+  secondary = true).
+- Movement let go (stick under 0.2, `GET_CONTROL_NORMAL` of `INPUT_MOVE_UD` / `_LR`) for 3 ticks during a moving
+  transition, 150 ms in: a get-down ends and hands over to the prone locomotion. A get-up still before 60 % restarts as
+  the still get-up from `phase / 0.6 * 0.85` with a 0.15 s blend (the run get-ups are upright from about 60 %, the still
+  ones at about 85 %); later than that it ends.
+- While a transition plays: `INPUT_SPRINT` off, and `SET_PED_MAX_MOVE_BLEND_RATIO` to the speed the clip ends in (crouch
+  run 2 x rate, crouch walk 1 x rate, run 2, walk 1, still 0), else the player slides at run speed under the clip.
+  While prone: held at 2 (sprinting prone only slides). Cleared with `_CLEAR_PED_MAX_MOVE_BLEND_RATIO` otherwise.
 
-Control action hashes (joaat of the names, which openrage's `names-text.tsv` lists as `hash-slot` names):
-`INPUT_DUCK` 0xDB096B85, `INPUT_JUMP` 0xD9D0E1C0, `INPUT_AIM` 0xF84FA74F, `INPUT_ATTACK` 0x07CE1E61. VISE's
-mouse-and-keyboard doc and VODKA's `bindings.ini` put crouch on L3 (`LS = Ctrl`). **That INPUT_DUCK is the action
-behind L3 on foot is assumed.** All four are ini settings.
+### Input
 
-No RVAs are patched or hooked. The fix uses natives only, so it doesn't check the game build itself. The RVAs above are
-just evidence.
+- The hold is the game's prompt (above), so no hold timing is ours.
+- `INPUT_DUCK` read by `IS_CONTROL_PRESSED` is used for taps only. On a tap the game saw while standing or crouching,
+  whatever keyboard key (`GetAsyncKeyState`, not mouse buttons) or pad button went down in the last 4 ticks is learned
+  as the crouch button. While prone the game may not report crouch, so that learned button is read directly. Works for
+  any binding, keyboard or controller.
+- Pads are read through VODKA's own `SDL3.dll` (`SDL_GetGamepads`, `SDL_GetGamepadFromID`, `SDL_GetGamepadButton`,
+  `SDL_GetGamepadAxis`, relisted once a second), mapped to XInput's button bits; XInput when SDL3 has no pad.
+- Prone: `IS_CONTROL_JUST_PRESSED(INPUT_JUMP)` stands up, a crouch tap gets up into a crouch. Only after those is a
+  stance other than 2 (or ragdoll, fall, water, vehicle) read as the game ending prone.
+- Melee is off while prone (`INPUT_MELEE_ATTACK` 0xB2F377E8, `_LIGHT` 0x215BD5F2, `_HEAVY` 0x72C288E6, `_BLOCK`
+  0xB5EEEFB7, `_GRAPPLE` 0x2277FAE9, `_GRAPPLE_ATTACK` 0xADEAF48C, `INPUT_SHOVE` 0xFEDBB790): on keyboard the reload
+  key is also melee, and a kick stands the player up.
 
-## Verified, assumed, unknown
+### Aiming prone
 
-**Verified (by reading the 1.0.2.1 executable):**
-- Prone is a real stance: ped mode 2, with its own motion states for idle, walk and run, chosen by the same code as
-  crouch.
-- `_GET_PED_MODE` returns the current mode (`[C2C+0x14]`), and `_SET_PED_MODE_TYPE` reaches the stance setter with any
-  mode below 5, including 2. Mode 2 is treated like crouch: it gets the targeting flag and runs the crouch-style gates.
-- The prone get-down, get-up and crawl clip dictionaries exist, one per speed and per stance.
-- The native cell layouts listed above.
+- `+0x00C7B0A0` ("may this ped use its weapon") refuses prone three times: being entered (`+0x00C7B0FD`, lasts about
+  six seconds after getting down), prone (`+0x00C7B113`), being left (`+0x00C7B128`). Each is a 6-byte `jne` to "return
+  0", nopped. All three or none.
+- The aim tree has no prone branch. `+0x00AE9890` (selector, ped, request) gathers 16 keys and asks the tree
+  `+0x042B9CA0` for an aim definition. A stub at its entry notes the player's selector. A stub right after the tree walk
+  (`+0x042B9CEC`, `test rax, rax ; je +0x042B9D93`) answers a walk of the player's selector that found nothing, with key
+  2 = aim (`0xB01E2F36`, at keys `+0x10`), with our definition for key 1 = LongArms (`0x2CA88393`) or ShortArms
+  (`0x74D02303`), written to the answer in `rsi`, and leaves through the "nothing found" exit.
+- Our definitions use the game's types (definition type word `+0x0634A698`, entry `+0x066A69C0`; each must hold a
+  pointer into the image). Definition (0x30): type, name, entry list, count | room << 16, blend list (none). Entry
+  (0x38): type, pose id `+0x08`, intro / limits / extra (set, item) at `+0x0C` / `+0x14` / `+0x1C`, pose (set, item)
+  `+0x28`, sweep (set, item) `+0x30`.
+  - Long gun, two entries: pose 5C7759F3, intro 30B75C70/243C2D87, limits F64EC6FE/81946E07, pose C686A03F/5C7759F3,
+    sweep F64EC6FE/12DC1F91; and pose A4B5F85D, intro 30B75C70/ED153FFB, same limits, pose C686A03F/A4B5F85D, sweep
+    F64EC6FE/D6373976.
+  - Handgun, one entry (so it isn't scored against a body pose the handgun lacks prone). Chest-down: pose 5C7759F3,
+    intro 59D562E0/CBBDF588, limits F64EC6FE/81946E07, pose C686A03F/5C7759F3, sweep 6BFDB276/67CA466D. Raised:
+    pose CDC8C228, intro 8D985375/FA8FA4E3, limits 8D985375/D33AD1F6, extra AC9E7E35/99EB4537, pose 3BEFED58/CDC8C228,
+    sweep 8D985375/FF1F07D7. `HandgunStyle` swaps the entry in place; it applies at the next aim.
+- Handgun body pose: each aim state gets a body pose controller, `+0x00F24870` (controller, request). With no pose table
+  at controller `+0xA0` it clears the body pose and leaves, so a prone handgun aim never turns with the camera and
+  wraps past about 87 degrees right. A stub at that check (`+0x00F248D0`) gives the player's prone aim (request weapon
+  state `+0xE8` or next state `+0xF0` = aim) the rifle's prone pose table, and the pick then answers with the rifle's
+  prone body pose. Both are found once in pose set C686A03F through the registry at `+0x07C26480` (sorted {id, set}
+  pairs at `+0x128`, u16 count at `+0x130`): table type word `+0x0634A508` id 99E25FB1, body pose type word
+  `+0x0634CEF8` id 5C7759F3.
+- Reload side: prone reloads come as a left/right pair by camera yaw, and the pose is re-picked every frame (`+0x00F24E36`,
+  right after the pick: `mov r14, rax ; mov byte [rdi+0xCF], 1`; request in `rsi`, controller in `rdi`, current pose at
+  controller `+0xA8`). While the player's request (component `+0x1EB0`) is in a reload state (AE2016C6 prone, 5DA46B68
+  plain) for 120 ms with a pose at request `+0x78`, the pose in use is kept.
+- Firing without aim uses a weapon state with no prone poses (the player looks like standing up). While prone the attack
+  control stays off until the aim state has been on for `ShotDelay`; the fire press is read directly (left mouse while
+  the game window is in front, or a pad's right trigger past 40), aim is pressed for the player
+  (`SET_CONTROL_VALUE_NEXT_FRAME`, 1.0) for 0.9 s after, and the shot is owed until `IS_PED_SHOOTING` (2.5 s at most).
+  An injected attack never fires the weapon, so the shot is a real press, 70 ms every 160 ms: a `SendInput` left click,
+  or on a controller a right-trigger press on a virtual pad attached to VODKA's SDL3 (`SDL_AttachVirtualJoystick`,
+  gamepad type, 6 axes, 15 buttons; both triggers set to -32768 at once, since a new trigger sits half pressed), so the
+  game stays on the controller. Holding aim yourself switches all of this off.
 
-**Assumed (needs the in-game test):**
-- That the stance update accepts mode 2 for the player and plays the matching transition. The game's own scripts may
-  only ever use 0 and 1. There may be a blackboard or flag the scripts set first. Mode 1 scripts set a `Stealth`
-  blackboard value (openrage evidence note), and we don't know of one for prone.
-- That `INPUT_DUCK` is the crouch button and reads correctly through `IS_CONTROL_PRESSED(0, ...)`.
-- That reading a control before disabling it in the same frame gives its real state, as in earlier RAGE games. If a
-  disabled control reads "up", the swallow just ends early. A crouch release could then reach the game and crouch the
-  player. The log shows this as `crouch control up (swallowed)` right after going prone.
-- That the game's rest starts later than 0.35 s of holding. If rest still starts, lower `HoldTime`.
-- That the game picks the speed-matched transition itself.
+### Hook mechanics
 
-**Unknown / not done:**
-- **Aiming, shooting and reloading while prone.** The game has prone aim data
-  (`gameplay@combat@generic@normal@prone_front@ironsight@handgun`, `...@long_gun`, `...@lh_sweep@handgun`,
-  `...@rh_sweep@handgun`, `prone_back@ironsight@long_gun`, `mega_gameplay@combat@prone@long_gun`). I couldn't tell from
-  the code whether the player's aim task supports mode 2. The fix leaves aiming to the game (`AllowAim=1`) and logs what
-  happens with `Trace=1`. If aiming drops you out of prone or looks broken, set `AllowAim=0` to stay down without
-  aiming. Making prone aiming work if the game doesn't do it would need the aim task or move network changed, and that
-  isn't attempted.
-- Playing the prone clips ourselves (a clip-only fallback). The clip names inside the dictionaries come from a database
-  whose notice forbids use by automated tools (see the search log), so they aren't used. A clip-only version couldn't
-  crawl properly anyway.
-- What ped modes 3 and 4 are (game code passes 3 and 4 in a few places).
-- What blackboard key `0x4DCE2F16` is called.
+One 4 KB page within rel32 reach after the game image holds a small data block and the stubs (never freed: a game
+thread may be inside one). Every patch checks the game's bytes first and is put back on stop only if our bytes are still
+there. Patched: the table entry (8 bytes), three `call` targets, the prop-rule `jb`, the spot-rule `jne`, 5-byte jumps
+at the label lookup, the stance setter, the selector, the tree walk, the pose pick and the table check, and the three
+refusal `jne`s. Stubs use only `r10` / `r11` / `rax` where the game doesn't need them, as the working mod does.
 
-## In-game test
+## Settings ([Prone])
 
-Install `Prone.asi` (or ViceFixes.asi) in the VODKA plugins folder with the game closed. In `Prone.ini` (or the
-`[Prone]` section of ViceFixes.ini) set `Trace=1` for the first run.
-
-1. Load a save and stand somewhere open. Expect in the log:
-   `Prone: player mode at start: 0 (standing)` and the settings line
-   `Prone: hold crouch on (0.35 s), toggle key none, method _SET_PED_MODE_TYPE, ...`.
-2. Tap crouch. Expect `crouch control down` / `crouch control up` and `ped mode 1 (crouching)`. If tapping crouch shows
-   no `crouch control` lines, INPUT_DUCK isn't the crouch button. Try `ToggleKey=F9`, press F9, and report this.
-3. Hold crouch while standing still. Expect:
-   `going prone (crouch held; ... still at 0.00 m/s; the game should play on_foot_to_prone)`,
-   `_SET_PED_MODE_TYPE(ped, 2, instant=0) sent`, `ped mode 2 (prone)`, `prone after N s`.
-   The player should lie down with an animation, and the rest should not start.
-   - If you get `the game didn't take the prone request in 2.5 s (mode 0); asking again with instant=1` and then
-     `prone after ...`, the instant path works but the normal one doesn't. Set `InstantTransitions=1`.
-   - If you get `the game didn't take the prone request (mode stayed 0...)`, try `Method=1`, then `Method=2`, and send
-     the log.
-4. Crawl with the move stick, and sprint for the fast crawl. Mode should stay 2 (no `the game ended prone` line).
-5. Press crouch. Expect `leaving prone to crouching (crouch pressed; ...)` and `crouching after N s`.
-6. Go prone again and press jump. Expect `leaving prone to standing (jump pressed; ...)` and `standing after N s`.
-7. Try going prone while walking and while running, and getting up while crawling and fast crawling. Check the
-   animation matches the speed. The log names the dictionary the game should be using.
-8. While prone, aim, shoot and reload. Watch for `prone: aiming started (mode 2)` / `(mode 0)` and any
-   `the game ended prone` line. Tell us what it looks like.
-9. Switch the fix off in the VISE menu while prone. Expect `switched off while prone: standing the player up`.
-
-## Search log
-
-| Query / action | Source | Hits |
+| Key | Default | |
 |---|---|---|
-| `prone\|crawl` in dictionary names | DurtyFree `gta-vi-data-dumps/animDicts.json` (70,119 dicts) | 58 dicts (prone locomotion set listed above, combat prone aim, ai_getup to_prone, grapple, scripted crawls) |
-| `prone\|crouch\|stealth\|crawl` in native names and estimates | openrage `natives-gta6-merged.json` | 4 (TASK_SET_CROUCH_MOVEMENT, 2 stealth-kill, 1 flow stealth) |
-| `anim\|clip\|motion\|movement\|move_` named natives | same | 112 (anim dict streaming, PLAY_ENTITY_SCRIPTED_ANIM, FORCE_PED_MOTION_STATE, TASK_FORCE_MOTION_STATE, move rate/blend natives) |
-| `TASK_PLAY\|SCRIPTED_ANIM\|CONFIG_FLAG\|DUCK...` | same | 12 (TASK_PLAY_ANIM is gone; IS_PED_DUCKING is a stub) |
-| PAD namespace | same | 22 (IS_CONTROL_PRESSED, DISABLE_CONTROL_ACTION...; no IS_DISABLED_CONTROL_PRESSED) |
-| condition natives (on foot, ragdoll, swimming...) | same | 26 |
-| `INPUT_*` names | openrage `names-text.tsv` | 180 (INPUT_DUCK, INPUT_JUMP, INPUT_AIM, INPUT_ATTACK, INPUT_SPRINT) |
-| `prone` in text names | same | 3 (`prone`, `injured_prone`, a getup dict) |
-| GTA V motion state names, joaat, matched in the exe | our script over `game_scarlett_master.exe` | ActionMode / Crouch / Idle... all match. Hashes for `MotionState_Prone_Idle/_Walk/_Run`: 12 / 11 / 12 occurrences; `MotionState_Prone`: 0 |
-| FORCE_PED_MOTION_STATE handler and helpers | dumpbin `0x04BCA100`, `0x04BEC560`, `0x03C93080` | validator lists motion states; prone states are allowed |
-| motion state users | dumpbin `0x00213AC0`, `0x00E487A0`, `0x009C4EF0`, `0x02006E50`, `0x05C193F0`, `0x04F14A50` | mode 2 = prone proven |
-| TASK_SET_CROUCH_MOVEMENT chain | dumpbin `0x044C8120`, `0x044DF180`, `0x03049940`, `0x03049A60`, `0x00A00F00`, `0x0077BC00/C60`, `0x0077D050`, `0x0077CDC0` | stance setter and checks |
-| calls to the C2C getter `0x04D9F7C0` | our call scanner | 4,620 call sites; 320 read `+0x14/+0x18` |
-| native handlers reaching a `+0x14/+0x18` reader | our handler matcher over openrage `handlers.tsv` | 5, giving `_GET_PED_MODE` |
-| native handlers reaching the stance setter `0x00A00F00` | same | 24 setter call sites, 1 native: `_SET_PED_MODE_TYPE` |
-| `anim\|motion\|crouch\|prone\|C2C` | VISE source and docs (MIT) | ECS reference (C2C), ped-flags-anims-tasks (ScriptedAnimParams, JOAAT dicts), vise-console control groups, mnk-controls (crouch = L3). VISE code isn't copied |
-| `PLAY_ENTITY_SCRIPTED_ANIM\|REQUEST_ANIM_DICT\|FORCE_PED_MOTION_STATE` hashes | other local mod clones (excluding the seven listed projects) | 40 files (vicehook tables, Kerosene, ML6 DBs). Not needed after the above |
-| RTTI class names (`Prone`, `Task`, `Motion`) | q8j-dev gta-6-decompile `rtti_classes.tsv` | 192 classes, none are game task classes (stripped) |
-| `prone` | VODKA `bindings.ini` (game folder) | 0; crouch is `LS = Ctrl` |
-| `prone` clip names | OnlyMoisties `gta6-native-db` `names/anims.tsv` | Opened before I saw its README notice forbidding use by automated tools. Nothing from it is used: the dictionary names here come from DurtyFree, and clip names aren't used |
-| file names | OpenVI-CE `GTA6-StringsDatabase` | "All rights reserved". Not used |
-| PortWatch mods API | | Not checked |
+| `HoldCrouch` | 1 | 0 = the fix does nothing (holding crouch rests as in the game) |
+| `HandgunStyle` | empty | key that switches the prone handgun aim between chest-down and raised |
+| `GetDownStillSpeed`, `GetDownWalkingSpeed`, `GetDownRunningSpeed` | 0.8 | clip rates, 0.5 to 1.5 |
+| `GetUpStillSpeed`, `GetUpWalkingSpeed`, `GetUpRunningSpeed` | 0.8 | clip rates, 0.5 to 1.5 |
+| `WalkTransitionAbove` | 0.4 | m/s, 0.1 to 3.0 |
+| `RunTransitionAbove` | 3.0 | m/s, 1.0 to 8.0 |
+| `ShotDelay` | 150 | ms, 0 to 1000 |
+| `DetailedLog` | 0 | every get-down, get-up and prone aim in the log (`DebugLog=1` does the same) |
 
-None of the seven projects named in the brief, their forks or their local clones were opened.
+The on/off switch is in the game's Settings screen through the core. 0.1.x keys (`HoldTime`, `ToggleKey`, `Method`,
+`CrouchKey`, `JumpKey`, `PadButtons`, ...) are no longer read.
+
+## Differences from the source mod
+
+- Ours: switching the fix off while prone stands the player up at once (nothing else would get them up).
+- Ours: a new player ped (character switch, respawn) resets the fix's state.
+- The source's own ini file and its self-updating are replaced by the core's `[Prone]` section.
+- Nothing else is left out. Every fact above maps onto VISE 0.9.8 natives or direct patches; none needed the source's
+  own loader.
+
+## Known interaction
+
+**NoForcedWalk** holds the player's move blend ratio cap at 3, ignores script caps below 3 for the player through its
+hook on the `SET_PED_MAX_MOVE_BLEND_RATIO` handler, and switches the sprint button back on each frame. With both fixes on,
+Prone's caps (transition speeds, 2 while prone) and its sprint block are undone, so the player may slide under
+transitions and slide when sprinting prone. Needs a small cross-fix change (see the report).
+
+## In-game test list
+
+1. Standing still, hold crouch: the prompt says "Prone"; when it fills, the player lies down with the standing get-down.
+2. Tap crouch: still a normal crouch. Crouching still, hold crouch: the crouch get-down.
+3. Walk, hold crouch: the walking get-down, ending in a crawl. Run: the running get-down into the fast crawl. Crouch-walk:
+   the crouch-walk get-down.
+4. Hold crouch on a table or car roof, and while running: prone still works. Mid-jump: no prompt.
+5. Crawl with the stick / WASD; the run button gives the fast crawl; sprint doesn't slide.
+6. Prone still: jump stands up; crouch gets up into a crouch. Crawling: jump comes up into a walk, crouch into a
+   crouch-walk. Fast crawl: into a run / crouch-run. Let go of movement early in a get-up: finishes rising in place.
+7. Change the six speed settings and the two thresholds; the transitions follow.
+8. Prone with a rifle: aim (LT / right mouse), shoot, reload; turning while reloading doesn't flip the reload side.
+   The player stays prone when aiming.
+9. Prone with a pistol: aim right past 90 degrees, the body turns. With `HandgunStyle` set, the key switches between
+   chest-down and raised (next aim).
+10. Prone, fire without aiming (left mouse, then RT on a controller): the gun comes up and fires after `ShotDelay`; on a
+    controller the game stays in controller mode.
+11. Prone, press the reload key with a full magazine: no kick.
+12. Ragdoll, fall, water or a vehicle while prone: the fix lets go; holding crouch works again after.
+13. Switch the fix off in Settings while prone: the player stands up; holding crouch rests as in the game again.
+14. With `HoldCrouch=0`: holding crouch rests as in the game.
+15. With NoForcedWalk on too: check transitions and sprinting prone for sliding (known interaction).

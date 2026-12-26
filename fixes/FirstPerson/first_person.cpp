@@ -1,27 +1,30 @@
-// First Person: the game's own first-person camera, reached through the normal camera-view control.
+// First Person: the game's own first-person camera, switched from the game's camera menu, plus a horizontal FOV setting.
 //
-// The game keeps the player's camera point of view in one camera system (type hash 0x2B95EA5E). Its field +0x98 is 0 for
-// the third-person views and 2 for first person, and the rest of the game already reacts to it (the follow cameras, the
-// HUD and the vehicle cameras all test it). The view control (Xbox View button) only steps through the third-person
-// views (+0xAC, 0..3); first person has its own input that nothing in this build lets the player press, and the script
-// command for the view mode refuses anything above 2.
+// Build 1.0.2.1 already has a complete first-person mode and a camera-menu prompt for it (action 0x5596A781): the view
+// update reads that prompt and switches the point of view itself. The prompt is just never added to the menu. This fix:
+//   1. adds the first-person prompt next to the camera prompts the view update adds each frame;
+//   2. changes one return value (image+0x36CA407) so the menu allows it;
+//   3. keeps first person on once the player picked it: when the game drops back to third person by itself (vehicles,
+//      short camera holds), first person is put back as soon as the game allows it again; picking the prompt again
+//      turns it off and goes back to the third-person view the player prefers;
+//   4. leaves out the camera "blink" effect that first person would otherwise play when nothing changes;
+//   5. sets the horizontal field of view of the gameplay camera (first person on foot / in vehicles, and optionally
+//      third person), in tan space so the game's zoom still works.
 //
-// This fix hooks the function that steps to the next view (image+0x42245C0), only when the view control calls it:
-//   - after the farthest view, instead of wrapping round to the nearest one, it turns first person on;
-//   - in first person, the next press turns it off again, back to the nearest view.
-// The game skips the view control while first person is on, so one jump (two bytes at image+0x42243D4) is removed to let
-// the press through. Turning first person on and off goes through the game's own setter (image+0x5711080), and the game
-// still takes first person away when a mission, cutscene or script asks it to, the same as for its own toggle.
+// Every game function is hooked at its start through VISE. Two of them are called from many places, so their detours act
+// only for the one call site that matters (the return address).
 //
-// If the host already offers a first-person view of its own, this fix stays out of the way: it checks the bytes of the
-// camera code it relies on before it starts (a host that patched them in shows up there), and if first person is ever
-// switched on by something other than this fix, it removes its hook and patch and stays off.
+// When the host already has a first-person view of its own (VODKA's "First-person view" option rewrites the same call
+// sites), the call sites no longer call the game's functions; the fix then leaves first person (or the FOV) to the host.
 #include <windows.h>
 
 #include <intrin.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "vf.h"
@@ -36,297 +39,681 @@ namespace fp {
 namespace {
 
 // ---- build 1.0.2.1 --------------------------------------------------------------------------------------------------
-constexpr uint64_t kNextView = 0x42245C0;      // void NextView(view*): +0xAC = the next third-person view
-constexpr uint64_t kNextViewFromPress = 0x42243DE;  // where the view-control branch of the update returns from it
-constexpr uint64_t kPressBranch = 0x42243C8;   // that branch: ...; cmp [rsi+98h],0; jne skip; mov rcx,rsi; call NextView
-constexpr uint64_t kPressSkip = 0x42243D4;     // the "jne skip" (75 0F) that leaves out the view control in first person
-constexpr uint64_t kSetPov = 0x5711080;        // void SetPov(view*, int): +0x9C = old +0x98, +0x98 = new
+// The view update (image+0x42240E0) and what it calls.
+constexpr uint64_t kBeforePrompts = 0x20B9640;      // void (view, ped): the last call before the update reads the prompts
+constexpr uint64_t kBeforePromptsCall = 0x42242BA;  // its one caller
+constexpr uint64_t kAddPrompt = 0x417E80;           // (prompt list, action hash, context): adds a prompt to the menu
+constexpr uint64_t kAddPromptCall = 0x422426F;      // the update adding the 0xB36375C2 camera prompt
+constexpr uint64_t kAddPromptReturn = kAddPromptCall + 5;
+constexpr uint64_t kMenuAllow = 0x36CA407;          // mov eax,198h in the camera menu's availability function
+constexpr uint64_t kPromptList = 0xA9B3E18;         // global: the prompt list (count +0xE94, entries +0xE98)
+constexpr uint64_t kPromptPicked = 0x14C9A0;        // u8 (count, entries, hash): that prompt was picked this frame
+constexpr uint64_t kSetPov = 0x5711080;             // void (view, pov)
+constexpr uint64_t kPreferredView = 0x6DE5D0;       // u32 (view): the third-person view the player prefers
+constexpr uint64_t kApplyView = 0x5710FC0;          // void (view, third-person view, 1)
+constexpr uint64_t kBroadcast = 0x4224500;          // void (view): pushes the point of view to the per-context views
+constexpr uint64_t kDominantDirector = 0x98C14E8;   // global: the camera director in charge
+constexpr uint64_t kGameplayDirector = 0x99FECE8;   // global: the gameplay director
+// The camera effect start (90 callers) and the one call that plays the first-person blink.
+constexpr uint64_t kFxStart = 0xB2CB00;
+constexpr uint64_t kFxStartCall = 0x4238A7D;
+constexpr uint64_t kFxStartReturn = kFxStartCall + 5;
+// The final camera frame handoff, and what the FOV code reads.
+constexpr uint64_t kPublish = 0xF51CB0;     // void (frame): frame +0x50 is the vertical FOV in degrees
+constexpr uint64_t kPublishCall = 0xC6CB20;  // its one caller (frame = rsp+1D0h there)
+constexpr uint64_t kViewGetter = 0x5073C20;  // view* (): the point-of-view system
+constexpr uint64_t kViewTable = 0x65B7D70;
+constexpr uint64_t kGameplayTable = 0x65B6020;
+constexpr uint64_t kDirectorCount = 0x98C14F4;  // u32
+constexpr uint64_t kCamera = 0x98C1580;         // the rendered camera
+constexpr uint64_t kCameraClass = 0x98C1590;    // u32: its class hash
+constexpr uint64_t kCameraCount = 0x98C15B4;    // u32
+constexpr uint32_t kClassOnFoot = 0xA2E92989;
+constexpr uint32_t kClassInVehicle = 0x1F13C983;
 
-// The camera view system's fields.
-constexpr size_t kPov = 0x98;            // int: 0 third person, 2 first person
-constexpr size_t kHoldOwner = 0x30;      // with +0x38: a camera hold; when both are set, *(+0x38) != 0 means held
+constexpr uint32_t kFirstPersonAction = 0x5596A781;
+constexpr uint32_t kBlinkLayer = 0x11;
+
+// The point-of-view system's fields.
+constexpr size_t kHoldOwner = 0x30;   // with +0x38: a camera hold; held when both are set and *(+0x38) != 0
 constexpr size_t kHoldFlag = 0x38;
-constexpr size_t kRequestId = 0xA8;      // int, with +0xD6
-constexpr size_t kView = 0xAC;           // int: the third-person view, 0 nearest .. 3
-constexpr size_t kScriptBlockA = 0xD3;   // byte: first person not allowed now
-constexpr size_t kRequestOn = 0xD6;      // byte: with +0xA8 == 0, first person not allowed now
-constexpr size_t kScriptBlockB = 0xDE;   // byte: first person not allowed now
-constexpr int kPovThird = 0;
-constexpr int kPovFirst = 2;
+constexpr size_t kPov = 0x98;          // u32: 0 third person, 2 first person
+constexpr size_t kRequestPov = 0xA8;   // i32: the point of view a camera request asks for
+constexpr size_t kScriptBlock = 0xD3;  // first person not allowed (scripts)
+constexpr size_t kComeBack = 0xD4;     // first person taken away, comes back when allowed
+constexpr size_t kRequestOn = 0xD6;    // a camera request is active
+constexpr size_t kPrefersThird = 0xD8;
+constexpr size_t kPedBlock = 0xDE;     // first person not allowed (the ped)
+constexpr size_t kUserPicked = 0xDF;
+constexpr size_t kUsePreferred = 0xE8;
+constexpr size_t kDirectorOwns = 0xE9;  // another director decides the view
+constexpr uint32_t kPovThird = 0;
+constexpr uint32_t kPovFirst = 2;
+constexpr uint32_t kDefaultThirdView = 2;
+// The gameplay director's fields.
+constexpr size_t kGdMeta = 0x270;          // its settings; +0x190 = the first-person blink effect hash
+constexpr size_t kGdMetaBlink = 0x190;
+constexpr size_t kGdFirstActive = 0xBEC;
+constexpr size_t kGdToThird = 0xBF1;       // switching to third person this frame
+constexpr size_t kGdToFirst = 0xBF2;       // switching to first person this frame
+constexpr size_t kGdFrameFov = 0x1D0;      // the director's own frame (+0x180), FOV +0x50
+constexpr size_t kGdMode = 0x258, kGdFlag = 0x25E, kGdCameraA = 0x238, kGdCameraB = 0x910;
+constexpr size_t kFrameFov = 0x50;
 
-// _IS_IN_FULL_FIRST_PERSON_MODE: +0x98 == 2, or first person waiting to come back (+0xD4) after the game took it away.
-constexpr uint64_t kNativeIsFirstPerson = 0x6BA55EF6A2A154F5ull;
-
-// The hook site: the function's first 32 bytes.
-constexpr uint8_t kNextViewStart[32] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x8B, 0x91, 0xAC, 0x00, 0x00,
-                                        0x00, 0x48, 0x89, 0xCE, 0xE8, 0x9C, 0x02, 0x00, 0x00, 0x89, 0x86,
-                                        0xAC, 0x00, 0x00, 0x00, 0x89, 0xC7, 0x80, 0xBE, 0xD9, 0x00};
-// The view-control branch around the jump that is removed.
-constexpr uint8_t kPressBranchBytes[22] = {0x80, 0xF3, 0x01, 0x75, 0x18, 0x83, 0xBE, 0x98, 0x00, 0x00, 0x00,
-                                           0x00, 0x75, 0x0F, 0x48, 0x89, 0xF1, 0xE8, 0xE2, 0x01, 0x00, 0x00};
-constexpr uint8_t kPressSkipOld[2] = {0x75, 0x0F};
-constexpr uint8_t kPressSkipNew[2] = {0x90, 0x90};
-// The setter, whole.
-constexpr uint8_t kSetPovBytes[24] = {0x8B, 0x81, 0x98, 0x00, 0x00, 0x00, 0x39, 0xD0, 0x75, 0x01, 0xC3, 0x89,
-                                      0x81, 0x9C, 0x00, 0x00, 0x00, 0x89, 0x91, 0x98, 0x00, 0x00, 0x00, 0xEB};
-
-// The camera view code this fix relies on, as FNV-1a 64 hashes of the original bytes. A host or mod that changed any of
-// it (for instance to add its own first-person view) makes the fix stay off.
-struct Region {
-    const char* name;
+// Expected bytes.
+constexpr uint8_t kBeforePromptsStart[16] = {0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0xC6, 0x81,
+                                             0xED, 0x00, 0x00, 0x00, 0x00, 0x48, 0x85, 0xD2};
+constexpr uint8_t kAddPromptStart[24] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83,
+                                         0xEC, 0x30, 0x48, 0x8D, 0xB1, 0x88, 0x01, 0x04, 0x00, 0x48, 0x89, 0xCF};
+constexpr uint8_t kFxStartStart[24] = {0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53,
+                                       0x48, 0x83, 0xEC, 0x78, 0xC5, 0xF8, 0x29, 0x74, 0x24, 0x60, 0xC5, 0xF8};
+constexpr uint8_t kPublishStart[18] = {0x56, 0x57, 0x48, 0x81, 0xEC, 0xF8, 0x00, 0x00, 0x00,
+                                       0xC5, 0x78, 0x29, 0xBC, 0x24, 0xE0, 0x00, 0x00, 0x00};
+constexpr uint8_t kMenuAllowOld[5] = {0xB8, 0x98, 0x01, 0x00, 0x00};
+constexpr uint8_t kMenuAllowNew[5] = {0xB8, 0x01, 0x00, 0x00, 0x00};
+constexpr uint8_t kSetPovStart[11] = {0x8B, 0x81, 0x98, 0x00, 0x00, 0x00, 0x39, 0xD0, 0x75, 0x01, 0xC3};
+constexpr uint8_t kPublishArg[8] = {0x48, 0x8D, 0x8C, 0x24, 0xD0, 0x01, 0x00, 0x00};  // lea rcx,[rsp+1D0h]
+struct Check {
     uint64_t rva;
-    uint32_t size;
-    uint64_t fnv;
+    uint8_t bytes[9];
+    size_t n;
 };
-constexpr Region kRegions[] = {
-    {"the camera view update", 0x42240E0, 0x420, 0x663DD05DCBDA4EBEull},
-    {"the view broadcast", 0x4224500, 0xC0, 0x1694CDD1658477D8ull},
-    {"the next-view function", 0x42245C0, 0x60, 0xE8941DE6AD1EC1D5ull},
-    {"the first-person hold check", 0x4224620, 0xE0, 0x78DA7853884ADB43ull},
-    {"the point-of-view setter", 0x5711080, 0x18, 0xC92C274EC4CF1BB0ull},
+constexpr Check kFovChecks[] = {
+    {0xF5202A, {0xE8, 0x81, 0xD8, 0x45, 0x04}, 5},                          // a call of the FOV writer
+    {0x53AFAC5, {0xC5, 0xFA, 0x11, 0x41, 0x50}, 5},                         // vmovss [rcx+50h],xmm0
+    {kViewGetter, {0x48, 0x83, 0xEC, 0x28, 0xE8, 0xA7, 0x00, 0x00, 0x00}, 9},
 };
+
+// IS_PED_IN_ANY_VEHICLE as VISE 0.9.x takes it (ped, 3 flags).
+constexpr uint64_t kNativeInAnyVehicle = 0xE2DA35F466854298ull;
+
+// ---- settings -------------------------------------------------------------------------------------------------------
+constexpr int kFovMin = 70, kFovMax = 120, kFovMaxUnlocked = 150, kFovDefault = 90;
+std::atomic<int> g_fovFoot{0};          // 0 = default (90)
+std::atomic<int> g_fovVehicle{0};       // 0 = default (90)
+std::atomic<int> g_fovThird{0};         // 0 = the game's own
+std::atomic<int> g_fovThirdVehicle{0};  // 0 = same as g_fovThird
+std::atomic<bool> g_unlockCap{false};
+int g_toggleKey = 0;
+bool g_followHost = true;
 
 // ---- state ----------------------------------------------------------------------------------------------------------
-using NextViewFn = void (*)(uint8_t* view);
-using SetPovFn = void (*)(uint8_t* view, int pov);
+using BeforePromptsFn = void (*)(uint8_t* view, void* ped);
+using AddPromptFn = uint64_t (*)(uint64_t list, uint32_t hash, uint64_t ctx);
+using FxStartFn = uint64_t (*)(uint32_t fx, uint32_t layer, uint32_t a3, float a4, uint8_t a5);
+using PublishFn = void (*)(uint8_t* frame);
+using SetPovFn = void (*)(uint8_t* view, uint32_t pov);
+using PreferredViewFn = uint32_t (*)(uint8_t* view);
+using ApplyViewFn = void (*)(uint8_t* view, uint32_t thirdView, uint32_t one);
+using BroadcastFn = void (*)(uint8_t* view);
+using PickedFn = uint8_t (*)(uint32_t count, uint64_t entries, uint32_t hash);
+using ViewGetterFn = uint8_t* (*)();
 
-void* g_nextViewOriginal = nullptr;  // VISE fills it in
-vise_handle_t g_hook{};
-vf::Patch g_pressPatch;
+void* g_beforePromptsOrig = nullptr;
+void* g_addPromptOrig = nullptr;
+void* g_fxStartOrig = nullptr;
+void* g_publishOrig = nullptr;
+vise_handle_t g_hBeforePrompts{}, g_hAddPrompt{}, g_hFxStart{}, g_hPublish{};
+vf::Patch g_allowPatch;
 
-std::atomic<bool> g_live{false};         // the detour acts (otherwise it only calls the original)
-std::atomic<uint8_t*> g_view{nullptr};    // the camera view system, as last seen by the detour
-std::atomic<bool> g_owned{false};        // first person is on because of this fix
-std::atomic<uint32_t> g_changes{0};      // bumped each time the detour changes the point of view
-std::atomic<bool> g_inVehicle{false};    // from the script thread
-bool g_onFoot = true;                    // settings
-bool g_inVehicles = true;
+std::atomic<bool> g_fpLive{false};   // the first-person detours act
+std::atomic<bool> g_fovLive{false};  // the FOV detour acts
+std::atomic<bool> g_want{false};     // the player wants first person
+std::atomic<bool> g_applied{false};  // first person is (or was last) on because of the player's choice
+std::atomic<uint8_t*> g_view{nullptr};
+std::atomic<int> g_vehicleState{0};  // 0 unknown, 1 on foot, 2 in a vehicle (from the script thread)
 
-bool g_standingDown = false;  // something else switched first person on: hook and patch removed, the fix idles
-bool g_prevFirst = false;
-uint32_t g_prevChanges = 0;
-int g_nativeFails = 0;
+// Counters for the log (the detours never write the log themselves).
+std::atomic<uint32_t> g_updates{0}, g_promptsAdded{0}, g_picks{0}, g_forcedOn{0}, g_restored{0}, g_blinks{0};
+std::atomic<uint32_t> g_fovApplied{0};
+std::atomic<int> g_lastFovLogged{-1};
+
+bool g_fpOn = false, g_fovOn = false, g_hostFp = false, g_hostFov = false;
+uint32_t g_seenUpdates = 0, g_seenAdded = 0, g_seenPicks = 0, g_seenOn = 0, g_seenOff = 0, g_seenBlinks = 0;
+bool g_saidPrompt = false, g_saidNoPrompt = false, g_saidFov = false;
+double g_clock = 0, g_nextPoll = 0, g_noPromptSince = -1;
+bool g_keyDown = false;
 
 // ---- memory ---------------------------------------------------------------------------------------------------------
-bool readI32(const uint8_t* at, int& out) { return vf::readMem(at, &out, sizeof(out)); }
-bool readU8(const uint8_t* at, uint8_t& out) { return vf::readMem(at, &out, sizeof(out)); }
-bool readPtr(const uint8_t* at, uint64_t& out) { return vf::readMem(at, &out, sizeof(out)); }
+bool ptrOk(uint64_t p) { return p >= 0x10000 && p < 0x00007FFFFFFF0000ull; }
+template <class T>
+bool rd(const void* at, T& out) {
+    return vf::readMem(at, &out, sizeof(T));
+}
+template <class T>
+bool rdOff(const uint8_t* base, size_t off, T& out) {
+    return rd(base + off, out);
+}
+uint64_t globalPtr(uint64_t rva) {
+    uint64_t v = 0;
+    return rd(vf::rva(rva), v) ? v : 0;
+}
+// A call rel32 at `site` that goes to `target`.
+bool callsTo(uint64_t site, uint64_t target) {
+    uint8_t b[5] = {};
+    if (!vf::readMem(vf::rva(site), b, sizeof(b)) || b[0] != 0xE8) return false;
+    int32_t rel = 0;
+    memcpy(&rel, b + 1, 4);
+    return site + 5 + int64_t(rel) == target;
+}
+template <class F>
+F fn(uint64_t rva) {
+    return reinterpret_cast<F>(vf::rva(rva));
+}
+bool cameFrom(void* ret, uint64_t rvaReturn) { return reinterpret_cast<uint64_t>(ret) == vf::gameBase() + rvaReturn; }
 
-uint64_t hashRegion(uint64_t rva, uint32_t size, bool& ok) {
-    uint64_t h = 0xCBF29CE484222325ull;
-    uint8_t buf[256];
-    ok = true;
-    for (uint32_t done = 0; done < size;) {
-        const uint32_t n = size - done < sizeof(buf) ? size - done : uint32_t(sizeof(buf));
-        if (!vf::readMem(vf::rva(rva + done), buf, n)) {
-            ok = false;
-            return 0;
-        }
-        for (uint32_t i = 0; i < n; ++i) {
-            h ^= buf[i];
-            h *= 0x100000001B3ull;
-        }
-        done += n;
-    }
-    return h;
+// The gameplay director is the one in charge of the camera.
+bool gameplayInCharge() {
+    const uint64_t gd = globalPtr(kGameplayDirector);
+    return ptrOk(gd) && globalPtr(kDominantDirector) == gd;
 }
 
-// Calls the game's setter. No C++ objects here: __try needs a plain frame.
-bool setPov(uint8_t* view, int pov) {
-    const SetPovFn set = reinterpret_cast<SetPovFn>(vf::rva(kSetPov));
-    __try {
-        set(view, pov);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
+// The first-person prompt was picked in the camera menu this frame.
+bool promptPicked() {
+    const uint64_t list = globalPtr(kPromptList);
+    if (!ptrOk(list)) return false;
+    uint32_t count = 0;
+    uint64_t entries = 0;
+    const uint8_t* l = reinterpret_cast<const uint8_t*>(list);
+    if (!rdOff(l, 0xE94, count) || !rdOff(l, 0xE98, entries) || !count || !ptrOk(entries)) return false;
+    return fn<PickedFn>(kPromptPicked)(count, entries, kFirstPersonAction) != 0;
+}
+
+// ---- first person: after the last call before the prompts are read ----------------------------------------------------
+void pushPov(uint8_t* view, uint32_t pov, bool restoreView) {
+    fn<SetPovFn>(kSetPov)(view, pov);
+    if (restoreView) {
+        uint8_t usePreferred = 0;
+        rdOff(view, kUsePreferred, usePreferred);
+        if (usePreferred) {
+            const uint32_t v = fn<PreferredViewFn>(kPreferredView)(view);
+            fn<ApplyViewFn>(kApplyView)(view, v ? v : kDefaultThirdView, 1);
+        }
+    }
+    view[kUserPicked] = 1;
+    view[kPrefersThird] = pov == kPovThird ? 1 : 0;
+    fn<BroadcastFn>(kBroadcast)(view);
+}
+
+void keepChoice(uint8_t* view) {
+    uint32_t pov = 0;
+    int32_t requestPov = 0;
+    uint8_t scriptBlock = 0, comeBack = 0, requestOn = 0, pedBlock = 0, directorOwns = 0;
+    uint64_t holdOwner = 0, holdFlag = 0;
+    if (!rdOff(view, kPov, pov) || !rdOff(view, kRequestPov, requestPov) || !rdOff(view, kScriptBlock, scriptBlock) ||
+        !rdOff(view, kComeBack, comeBack) || !rdOff(view, kRequestOn, requestOn) || !rdOff(view, kPedBlock, pedBlock) ||
+        !rdOff(view, kDirectorOwns, directorOwns) || !rdOff(view, kHoldOwner, holdOwner) ||
+        !rdOff(view, kHoldFlag, holdFlag))
+        return;
+    bool held = false;
+    if (holdOwner && ptrOk(holdFlag)) {
+        uint8_t h = 0;
+        held = rd(reinterpret_cast<const void*>(holdFlag), h) && h;
+    }
+    const bool inCharge = gameplayInCharge();
+    const bool cantEnter = scriptBlock || pedBlock || (requestOn && requestPov == int32_t(kPovThird));
+    const bool notNow = cantEnter || comeBack || directorOwns || held;
+
+    // The game itself switches right after this when the prompt was picked; only follow what it will do.
+    if (promptPicked()) {
+        g_picks.fetch_add(1);
+        if (inCharge && !directorOwns) {
+            if (pov == kPovFirst) {
+                g_want.store(false);
+                g_applied.store(false);
+            } else if (!notNow) {
+                g_want.store(true);
+                g_applied.store(true);
+            }
+        }
+        return;
+    }
+    if (g_want.load()) {
+        if (inCharge && !notNow && (!g_applied.load() || pov == kPovThird)) {
+            pushPov(view, kPovFirst, false);
+            g_applied.store(true);
+            g_forcedOn.fetch_add(1);
+        }
+        return;
+    }
+    if (!g_applied.load()) return;
+    // Turned off from outside the menu (the toggle key, the fix being stopped): back to third person once allowed.
+    view[kComeBack] = 0;
+    if (!inCharge || directorOwns) return;
+    g_applied.store(false);
+    pushPov(view, kPovThird, true);
+    g_restored.fetch_add(1);
+}
+
+void beforePromptsDetour(uint8_t* view, void* ped) {
+    reinterpret_cast<BeforePromptsFn>(g_beforePromptsOrig)(view, ped);
+    if (!g_fpLive.load() || !ptrOk(reinterpret_cast<uint64_t>(view))) return;
+    g_view.store(view);
+    g_updates.fetch_add(1);
+    keepChoice(view);
+}
+
+// ---- first person: the prompt ---------------------------------------------------------------------------------------
+uint64_t addPromptDetour(uint64_t list, uint32_t hash, uint64_t ctx) {
+    const AddPromptFn original = reinterpret_cast<AddPromptFn>(g_addPromptOrig);
+    if (g_fpLive.load() && cameFrom(_ReturnAddress(), kAddPromptReturn) && hash != kFirstPersonAction &&
+        ptrOk(list) && ptrOk(ctx)) {
+        original(list, kFirstPersonAction, ctx);
+        g_promptsAdded.fetch_add(1);
+    }
+    return original(list, hash, ctx);
+}
+
+// ---- first person: no blink while nothing changes --------------------------------------------------------------------
+uint64_t fxStartDetour(uint32_t fx, uint32_t layer, uint32_t a3, float a4, uint8_t a5) {
+    const FxStartFn original = reinterpret_cast<FxStartFn>(g_fxStartOrig);
+    if (layer == kBlinkLayer && g_fpLive.load() && cameFrom(_ReturnAddress(), kFxStartReturn)) {
+        const uint64_t gd = globalPtr(kGameplayDirector);
+        uint64_t meta = 0;
+        uint32_t blink = 0;
+        uint8_t active = 0, toThird = 0, toFirst = 0;
+        const uint8_t* g = reinterpret_cast<const uint8_t*>(gd);
+        if (ptrOk(gd) && rdOff(g, kGdMeta, meta) && ptrOk(meta) &&
+            rdOff(reinterpret_cast<const uint8_t*>(meta), kGdMetaBlink, blink) && rdOff(g, kGdFirstActive, active) &&
+            rdOff(g, kGdToThird, toThird) && rdOff(g, kGdToFirst, toFirst) && blink && fx == blink && active &&
+            !toThird && !toFirst && gameplayInCharge()) {
+            fx = 0;
+            g_blinks.fetch_add(1);
+        }
+    }
+    return original(fx, layer, a3, a4, a5);
+}
+
+// ---- FOV --------------------------------------------------------------------------------------------------------------
+int fovCap() { return g_unlockCap.load() ? kFovMaxUnlocked : kFovMax; }
+
+// The vertical FOV that gives `horizontal` degrees at 16:9 for a camera whose own vertical FOV is `native`, scaled in
+// tan space against the game's 54-degree baseline (so zoom and lens changes keep their ratio). 0 if out of range.
+float scaledFov(float native, int horizontal) {
+    if (horizontal < kFovMin || horizontal > fovCap() || !(native >= 1.0f && native <= 130.0f)) return 0;
+    const double rad = 3.14159265358979323846 / 180.0;
+    const double k = std::tan(horizontal * rad / 2) * (9.0 / 16.0) / std::tan(27.0 * rad);
+    const double v = 2.0 * std::atan(std::tan(native * rad / 2) * k) / rad;
+    if (!std::isfinite(v) || v < 1.0) return 0;
+    const double top = fovCap() > kFovMax ? 145.0 : 130.0;
+    return float(v < top ? v : top);
+}
+
+// The horizontal FOV wanted for this camera, or 0 to leave it.
+int wantedFov(bool first, bool inVehicle) {
+    if (first) {
+        const int v = (inVehicle ? g_fovVehicle : g_fovFoot).load();
+        return v ? v : kFovDefault;
+    }
+    const int tv = g_fovThirdVehicle.load();
+    if (inVehicle && tv) return tv;
+    return g_fovThird.load();
+}
+
+void publishDetour(uint8_t* frame) {
+    if (g_fovLive.load() && ptrOk(reinterpret_cast<uint64_t>(frame))) {
+        // Only the plain gameplay camera: one director (the gameplay one) and one camera, on foot or in a vehicle.
+        const uint64_t gd = globalPtr(kGameplayDirector), dom = globalPtr(kDominantDirector);
+        const uint64_t cam = globalPtr(kCamera);
+        uint32_t directors = 0, cameras = 0, cls = 0;
+        rd(vf::rva(kDirectorCount), directors);
+        rd(vf::rva(kCameraCount), cameras);
+        rd(vf::rva(kCameraClass), cls);
+        if (directors == 1 && cameras == 1 && gd && dom == gd && ptrOk(cam) &&
+            (cls == kClassOnFoot || cls == kClassInVehicle)) {
+            const uint8_t* g = reinterpret_cast<const uint8_t*>(gd);
+            uint64_t table = 0, camA = 0, camB = 0;
+            uint32_t mode = 0;
+            uint8_t flag = 1;
+            float native = 0;
+            if (rd(g, table) && table == vf::gameBase() + kGameplayTable && rdOff(g, kGdMode, mode) && mode == 1 &&
+                rdOff(g, kGdFlag, flag) && !flag && rdOff(g, kGdCameraA, camA) && camA == cam &&
+                rdOff(g, kGdCameraB, camB) && camB == cam && rdOff(g, kGdFrameFov, native)) {
+                uint8_t* view = fn<ViewGetterFn>(kViewGetter)();
+                uint64_t viewTable = 0;
+                uint32_t pov = 0;
+                if (ptrOk(reinterpret_cast<uint64_t>(view)) && rd(view, viewTable) &&
+                    viewTable == vf::gameBase() + kViewTable && rdOff(view, kPov, pov)) {
+                    const int vs = g_vehicleState.load();
+                    const bool inVehicle = vs ? vs == 2 : cls == kClassInVehicle;
+                    const int want = wantedFov(pov == kPovFirst, inVehicle);
+                    float* lens = reinterpret_cast<float*>(frame + kFrameFov);
+                    float now = 0;
+                    const float to = want ? scaledFov(native, want) : 0.0f;
+                    // Only while the frame still has the director's own value: blends and zooms are left alone.
+                    if (to > 0 && rd(lens, now) && now != to && now == native) {
+                        *lens = to;
+                        g_fovApplied.store(uint32_t(want) | (pov == kPovFirst ? 0x100u : 0u) |
+                                           (inVehicle ? 0x200u : 0u));
+                    }
+                }
+            }
+        }
+    }
+    reinterpret_cast<PublishFn>(g_publishOrig)(frame);
+}
+
+// ---- settings ---------------------------------------------------------------------------------------------------------
+// "default" -> 0, a number in range -> it, anything else -> `bad`.
+int parseFov(const char* s, int bad) {
+    if (!*s || !_stricmp(s, "default")) return 0;
+    char* end = nullptr;
+    const double d = strtod(s, &end);
+    if (end == s || !std::isfinite(d)) return bad;
+    const int v = int(std::lround(d));
+    return v >= kFovMin && v <= fovCap() ? v : bad;
+}
+
+void readSettings(bool first) {
+    char buf[64];
+    g_unlockCap.store(vf::iniBool(FP_ID, "UnlockFovCap", false));
+    const int foot = parseFov(vf::iniString(FP_ID, "FovOnFoot", "default", buf, sizeof(buf)), kFovDefault);
+    const int veh = parseFov(vf::iniString(FP_ID, "FovInVehicle", "default", buf, sizeof(buf)), kFovDefault);
+    const int third = parseFov(vf::iniString(FP_ID, "FovThirdPerson", "default", buf, sizeof(buf)), 0);
+    const int thirdVeh = parseFov(vf::iniString(FP_ID, "FovThirdPersonVehicle", "default", buf, sizeof(buf)), 0);
+    const bool changed = foot != g_fovFoot.load() || veh != g_fovVehicle.load() || third != g_fovThird.load() ||
+                         thirdVeh != g_fovThirdVehicle.load();
+    g_fovFoot.store(foot);
+    g_fovVehicle.store(veh);
+    g_fovThird.store(third);
+    g_fovThirdVehicle.store(thirdVeh);
+    g_toggleKey = vf::parseKey(vf::iniString(FP_ID, "ToggleKey", "", buf, sizeof(buf)));
+    g_followHost = vf::iniBool(FP_ID, "FollowHostFov", true);
+    if (first || changed) {
+        char tp[48] = "the game's own";
+        if (third || thirdVeh) snprintf(tp, sizeof(tp), "%d, in vehicles %d", third, thirdVeh ? thirdVeh : third);
+        LOG("FOV (horizontal at 16:9): first person on foot %d, in vehicles %d; third person %s",
+            foot ? foot : kFovDefault, veh ? veh : kFovDefault, tp);
+    }
+}
+
+// The host's own first-person FOV slider (VODKA F10 -> Display -> Camera, settings.ini [picture] first_person_fov).
+// When the player moves it during play, both first-person values follow and are saved.
+struct HostFov {
+    char path[MAX_PATH] = {};
+    FILETIME stamp{};
+    int last = -2;  // -2 not read yet
+} g_host;
+
+bool fileStamp(const char* path, FILETIME& out) {
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExA(path, GetFileExInfoStandard, &a)) return false;
+    out = a.ftLastWriteTime;
+    return true;
+}
+
+void findHostSettings() {
+    g_host = HostFov{};
+    char dir[MAX_PATH] = {};
+    const char* tail = "\\7952987A\\settings.ini";
+    FILETIME t{};
+    if (GetEnvironmentVariableA("LARP_DATA_DIR", dir, sizeof(dir)) && dir[0]) {
+        snprintf(g_host.path, sizeof(g_host.path), "%s%s", dir, tail);
+        if (fileStamp(g_host.path, t)) return;
+    }
+    if (GetEnvironmentVariableA("APPDATA", dir, sizeof(dir)) && dir[0]) {
+        snprintf(g_host.path, sizeof(g_host.path), "%s\\app.skuza.vodka\\data%s", dir, tail);
+        if (fileStamp(g_host.path, t)) return;
+    }
+    if (GetModuleFileNameA(nullptr, dir, sizeof(dir))) {
+        for (int up = 0; up < 8; ++up) {
+            char* slash = strrchr(dir, '\\');
+            if (!slash) break;
+            *slash = 0;
+            static const char* const kSubs[] = {"\\data", "\\gta-save"};
+            for (const char* sub : kSubs) {
+                snprintf(g_host.path, sizeof(g_host.path), "%s%s%s", dir, sub, tail);
+                if (fileStamp(g_host.path, t)) return;
+            }
+        }
+    }
+    g_host.path[0] = 0;
+}
+
+int readHostFov() {
+    char v[32] = {};
+    GetPrivateProfileStringA("picture", "first_person_fov", "", v, sizeof(v), g_host.path);
+    if (!v[0]) return 0;
+    return parseFov(v, -1);
+}
+
+void pollHostFov() {
+    if (!g_followHost || !g_host.path[0]) return;
+    FILETIME t{};
+    if (!fileStamp(g_host.path, t)) return;
+    if (g_host.last != -2 && CompareFileTime(&t, &g_host.stamp) == 0) return;
+    g_host.stamp = t;
+    const int v = readHostFov();
+    if (v < 0) return;  // not a value we take
+    if (g_host.last == -2) {
+        g_host.last = v;  // only changes made while playing are followed
+        return;
+    }
+    if (v == g_host.last) return;
+    g_host.last = v;
+    char s[16];
+    if (v) snprintf(s, sizeof(s), "%d", v);
+    else strcpy(s, "default");
+    vf::iniWrite(FP_ID, "FovOnFoot", s);
+    vf::iniWrite(FP_ID, "FovInVehicle", s);
+    LOG("the host's first-person FOV slider moved to %s: both first-person FOV values follow", s);
+    readSettings(false);
+}
+
+// ---- start / stop -------------------------------------------------------------------------------------------------------
+bool hostOwnsFirstPerson() { return !callsTo(kBeforePromptsCall, kBeforePrompts) || !callsTo(kAddPromptCall, kAddPrompt); }
+bool hostOwnsFov() { return !callsTo(kPublishCall, kPublish); }
+
+void stopFirstPerson(bool turnOff) {
+    g_fpLive.store(false);
+    vf::unhook(g_hBeforePrompts);
+    vf::unhook(g_hAddPrompt);
+    vf::unhook(g_hFxStart);
+    // Put the menu byte back only if it is still ours (a host may have written the same change).
+    if (g_allowPatch.applied && vf::bytesAre(kMenuAllow, kMenuAllowNew, sizeof(kMenuAllowNew)) && !g_hostFp)
+        g_allowPatch.restore();
+    if (turnOff && g_applied.load()) {
+        uint8_t* view = g_view.load();
+        uint32_t pov = 0;
+        if (view && rdOff(view, kPov, pov) && pov == kPovFirst) {
+            fn<SetPovFn>(kSetPov)(view, kPovThird);
+            LOG("first person off (the fix was switched off)");
+        }
+    }
+    g_want.store(false);
+    g_applied.store(false);
+    g_fpOn = false;
+}
+
+void stopFov() {
+    g_fovLive.store(false);
+    vf::unhook(g_hPublish);
+    g_fovOn = false;
+}
+
+bool startFirstPerson() {
+    if (hostOwnsFirstPerson()) {
+        g_hostFp = true;
+        LOG("the host already has its own first-person view (VODKA's \"First-person view\" option): the camera code this "
+            "fix uses is changed. First person is left to the host");
         return false;
     }
+    if (!vf::bytesAre(kMenuAllow, kMenuAllowOld, sizeof(kMenuAllowOld)) &&
+        !vf::bytesAre(kMenuAllow, kMenuAllowNew, sizeof(kMenuAllowNew))) {
+        LOG("the camera menu code at +%08llX isn't build 1.0.2.1's; first person stays off", (unsigned long long)kMenuAllow);
+        return false;
+    }
+    if (!vf::bytesAre(kSetPov, kSetPovStart, sizeof(kSetPovStart))) {
+        LOG("the point-of-view setter isn't build 1.0.2.1's; first person stays off");
+        return false;
+    }
+    g_hBeforePrompts = vf::hook(FP_ID, kBeforePrompts, reinterpret_cast<void*>(&beforePromptsDetour),
+                                &g_beforePromptsOrig, kBeforePromptsStart, sizeof(kBeforePromptsStart));
+    g_hAddPrompt = vf::hook(FP_ID, kAddPrompt, reinterpret_cast<void*>(&addPromptDetour), &g_addPromptOrig,
+                            kAddPromptStart, sizeof(kAddPromptStart));
+    if (!g_hBeforePrompts.id || !g_hAddPrompt.id) {
+        LOG("first person stays off (a function it needs couldn't be hooked; another mod or the host may hook it)");
+        stopFirstPerson(false);
+        return false;
+    }
+    if (vf::bytesAre(kMenuAllow, kMenuAllowOld, sizeof(kMenuAllowOld)) &&
+        !g_allowPatch.apply(kMenuAllow, kMenuAllowNew, sizeof(kMenuAllowNew), kMenuAllowOld)) {
+        LOG("couldn't change the camera menu byte at +%08llX; first person stays off", (unsigned long long)kMenuAllow);
+        stopFirstPerson(false);
+        return false;
+    }
+    g_hFxStart = vf::hook(FP_ID, kFxStart, reinterpret_cast<void*>(&fxStartDetour), &g_fxStartOrig, kFxStartStart,
+                          sizeof(kFxStartStart));
+    if (!g_hFxStart.id) LOG("the first-person blink can't be left out (hook refused); first person works anyway");
+    g_want.store(false);
+    g_applied.store(false);
+    g_fpLive.store(true);
+    g_fpOn = true;
+    return true;
 }
 
-// Why first person can't come on now, or nullptr. The same conditions under which the game takes it away again.
-const char* blockedReason(const uint8_t* view) {
-    const bool inVehicle = g_inVehicle.load();
-    if (inVehicle && !g_inVehicles) return "off in vehicles (InVehicles=0)";
-    if (!inVehicle && !g_onFoot) return "off on foot (OnFoot=0)";
-    uint64_t owner = 0, flag = 0;
-    if (!readPtr(view + kHoldOwner, owner) || !readPtr(view + kHoldFlag, flag)) return "the camera state can't be read";
-    if (owner && flag) {
-        uint8_t held = 0;
-        if (!readU8(reinterpret_cast<const uint8_t*>(flag), held)) return "the camera state can't be read";
-        if (held) return "the game is holding the camera";
+bool startFov() {
+    if (hostOwnsFov()) {
+        g_hostFov = true;
+        LOG("the host already sets the camera FOV at the same place; the FOV settings are left to the host");
+        return false;
     }
-    uint8_t a = 0, b = 0, req = 0;
-    int reqId = 0;
-    if (!readU8(view + kScriptBlockA, a) || !readU8(view + kScriptBlockB, b) || !readU8(view + kRequestOn, req) ||
-        !readI32(view + kRequestId, reqId))
-        return "the camera state can't be read";
-    if (a || b) return "a script has blocked first person";
-    if (req == 1 && reqId == 0) return "a camera request doesn't allow first person";
-    return nullptr;
-}
-
-// ---- the hook -------------------------------------------------------------------------------------------------------
-// Runs on the game's thread, in the camera view update.
-void nextViewDetour(uint8_t* view) {
-    const NextViewFn original = reinterpret_cast<NextViewFn>(g_nextViewOriginal);
-    const uint64_t from = reinterpret_cast<uint64_t>(_ReturnAddress());
-    // Only the view control: the update also calls this to replace a view that isn't available.
-    if (!g_live.load() || !view || from != vf::gameBase() + kNextViewFromPress) {
-        original(view);
-        return;
+    bool ok = vf::bytesAre(kPublishCall - 8, kPublishArg, sizeof(kPublishArg));
+    for (const Check& c : kFovChecks) ok = ok && vf::bytesAre(c.rva, c.bytes, c.n);
+    if (!ok) {
+        LOG("the camera FOV code isn't build 1.0.2.1's; the FOV settings stay off");
+        return false;
     }
-    g_view.store(view);
-    int pov = 0, before = 0;
-    if (!readI32(view + kPov, pov) || !readI32(view + kView, before)) {
-        original(view);
-        return;
+    g_hPublish = vf::hook(FP_ID, kPublish, reinterpret_cast<void*>(&publishDetour), &g_publishOrig, kPublishStart,
+                          sizeof(kPublishStart));
+    if (!g_hPublish.id) {
+        LOG("the FOV settings stay off (the camera frame function couldn't be hooked)");
+        return false;
     }
-    if (pov == kPovFirst) {
-        // Leave first person for the third-person view under it (the nearest one: see below).
-        if (setPov(view, kPovThird)) {
-            g_owned.store(false);
-            g_changes.fetch_add(1);
-            DEBUG("first person off, back to view %d", before);
-        }
-        return;
-    }
-    if (pov != kPovThird) return;  // as without the patch: the view control does nothing in other states
-
-    original(view);
-    int after = before;
-    readI32(view + kView, after);
-    if (after > before) return;  // still stepping through the third-person views
-
-    // The farthest view came round to the first again: first person comes in between. The nearest view stays set
-    // underneath, so leaving first person goes there.
-    if (const char* why = blockedReason(view)) {
-        DEBUG("view %d -> %d; first person isn't available now: %s", before, after, why);
-        return;
-    }
-    g_owned.store(true);
-    if (setPov(view, kPovFirst)) {
-        g_changes.fetch_add(1);
-        DEBUG("view %d -> first person", before);
-    } else {
-        g_owned.store(false);
-    }
-}
-
-// ---- start / stop ---------------------------------------------------------------------------------------------------
-void removeAll() {
-    g_live.store(false);
-    vf::unhook(g_hook);
-    g_pressPatch.restore();
-}
-
-bool isFirstPerson(bool& out) {
-    vf::Native n;
-    if (!n.call(kNativeIsFirstPerson)) return false;
-    out = n.retBool();
+    g_fovLive.store(true);
+    g_fovOn = true;
     return true;
 }
 
 bool start() {
-    g_onFoot = vf::iniBool(FP_ID, "OnFoot", true);
-    g_inVehicles = vf::iniBool(FP_ID, "InVehicles", true);
-    g_standingDown = false;
-    g_nativeFails = 0;
-    if (!g_onFoot && !g_inVehicles) {
-        LOG("OnFoot=0 and InVehicles=0: nothing to do");
-        return false;
-    }
+    g_hostFp = g_hostFov = false;
+    g_clock = g_nextPoll = 0;
+    g_noPromptSince = -1;
+    g_saidPrompt = g_saidNoPrompt = g_saidFov = false;
+    g_seenUpdates = g_updates.load();
+    g_seenAdded = g_promptsAdded.load();
+    g_seenPicks = g_picks.load();
+    g_seenOn = g_forcedOn.load();
+    g_seenOff = g_restored.load();
+    g_seenBlinks = g_blinks.load();
+    g_keyDown = false;
     if (!vf::gameBase()) {
         LOG("this isn't game build 1.0.2.1; the fix stays off");
         return false;
     }
-    for (const Region& r : kRegions) {
-        bool ok = false;
-        const uint64_t h = hashRegion(r.rva, r.size, ok);
-        if (!ok) {
-            LOG("%s (+%08llX) can't be read; the fix stays off", r.name, (unsigned long long)r.rva);
-            return false;
-        }
-        if (h != r.fnv) {
-            LOG("%s (+%08llX) isn't the game's original code (hash %016llX, expected %016llX). The host or another mod "
-                "has changed it, possibly for a first-person view of its own; this fix stays off so they don't fight",
-                r.name, (unsigned long long)r.rva, (unsigned long long)h, (unsigned long long)r.fnv);
-            return false;
-        }
+    readSettings(true);
+    findHostSettings();
+    if (g_host.path[0]) {
+        g_host.last = -2;
+        pollHostFov();
+        DEBUG("host settings: %s (first_person_fov %d)", g_host.path, g_host.last);
     }
-    if (!vf::bytesAre(kPressBranch, kPressBranchBytes, sizeof(kPressBranchBytes)) ||
-        !vf::bytesAre(kSetPov, kSetPovBytes, sizeof(kSetPovBytes)) ||
-        !vf::bytesAre(kNextView, kNextViewStart, sizeof(kNextViewStart))) {
-        LOG("the camera view code doesn't match build 1.0.2.1; the fix stays off");
-        return false;
-    }
-    bool first = false;
-    if (!isFirstPerson(first)) {
-        LOG("VISE refused the first-person check (native %016llX); the fix stays off",
-            (unsigned long long)kNativeIsFirstPerson);
-        return false;
-    }
-    if (first) {
-        LOG("first person is already on, and not from this fix: the host seems to have its own first-person view. "
-            "This fix stays off so they don't fight");
-        return false;
-    }
-
-    g_hook = vf::hook(FP_ID, kNextView, reinterpret_cast<void*>(&nextViewDetour), &g_nextViewOriginal, kNextViewStart,
-                      sizeof(kNextViewStart));
-    if (!g_hook.id) return false;  // logged by vf::hook
-    if (!g_pressPatch.apply(kPressSkip, kPressSkipNew, sizeof(kPressSkipNew), kPressSkipOld)) {
-        LOG("couldn't patch the view-control branch at +%08llX; the fix stays off", (unsigned long long)kPressSkip);
-        vf::unhook(g_hook);
-        return false;
-    }
-    g_owned.store(false);
-    g_prevFirst = false;
-    g_prevChanges = g_changes.load();
-    g_live.store(true);
-    LOG("ready: the camera-view control goes on to first person after the farthest view (on foot %s, in vehicles %s)",
-        g_onFoot ? "on" : "off", g_inVehicles ? "on" : "off");
-    DEBUG("hook +%08llX, patch +%08llX, setter +%08llX", (unsigned long long)kNextView, (unsigned long long)kPressSkip,
-          (unsigned long long)kSetPov);
+    const bool fp = startFirstPerson();
+    const bool fov = startFov();
+    if (!fp && !fov) return false;
+    LOG("ready: %s; %s", fp ? "first person is in the camera menu (gamepad: open the camera menu, pick first person)"
+                            : "first person is not added",
+        fov ? "FOV settings on" : "FOV settings off");
+    if (fp && g_toggleKey) LOG("ToggleKey also switches first person");
     return true;
 }
 
-void tick(double) {
-    if (g_standingDown) return;
-    g_inVehicle.store(vf::vehicleOf(vf::playerPed()).valid());
+bool gameFocused() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    return pid == GetCurrentProcessId();
+}
 
-    bool first = false;
-    if (!isFirstPerson(first)) {
-        if (++g_nativeFails == 300) LOG("the first-person check keeps failing; another first-person view can't be noticed");
-        return;
+void tick(double dt) {
+    g_clock += dt;
+
+    // On foot or in a vehicle, for the FOV.
+    const vf::Entity ped = vf::playerPed();
+    if (!ped.valid()) {
+        g_vehicleState.store(0);
+    } else {
+        vf::Native n;
+        if (n.arg(ped).arg(false).arg(false).arg(false).call(kNativeInAnyVehicle)) g_vehicleState.store(n.retBool() ? 2 : 1);
     }
-    const uint32_t changes = g_changes.load();
-    const bool quiet = changes == g_prevChanges;  // the detour changed nothing since the last frame
-    if (first && !g_prevFirst && quiet && !g_owned.load()) {
-        // Not this fix, and not the game bringing back first person it took away (that keeps the check true).
-        LOG("first person was switched on by something else (the host's own first-person option?). This fix removes "
-            "its hook and patch and stays off so the two don't fight");
-        removeAll();
-        g_standingDown = true;
-        return;
+
+    // The toggle key: the same choice as the menu prompt, kept by the camera update.
+    if (g_fpOn && g_toggleKey) {
+        const bool down = (GetAsyncKeyState(g_toggleKey) & 0x8000) != 0 && gameFocused();
+        if (down && !g_keyDown) {
+            const bool want = !g_want.load();
+            if (want) g_applied.store(false);
+            g_want.store(want);
+            DEBUG("toggle key: first person %s", want ? "wanted" : "not wanted");
+        }
+        g_keyDown = down;
     }
-    if (!first && quiet && g_owned.load()) {
-        g_owned.store(false);  // the game took it away for good (no comeback pending)
-        DEBUG("first person ended by the game");
+
+    // What the detours did since the last frame.
+    const uint32_t updates = g_updates.load(), added = g_promptsAdded.load(), picks = g_picks.load();
+    const uint32_t on = g_forcedOn.load(), off = g_restored.load(), blinks = g_blinks.load();
+    if (g_fpOn && added != g_seenAdded && !g_saidPrompt) {
+        g_saidPrompt = true;
+        LOG("the first-person prompt is in the camera menu");
     }
-    g_prevFirst = first;
-    g_prevChanges = changes;
+    if (picks != g_seenPicks) DEBUG("first-person prompt picked (now %s)", g_want.load() ? "on" : "off");
+    if (on != g_seenOn) DEBUG("first person put back on");
+    if (off != g_seenOff) DEBUG("first person off, back to third person");
+    if (blinks != g_seenBlinks && g_seenBlinks == 0) DEBUG("first-person blink left out (first time)");
+    if (g_fpOn && !g_saidPrompt && !g_saidNoPrompt && updates != g_seenUpdates) {
+        if (g_noPromptSince < 0) g_noPromptSince = g_clock;
+        else if (g_clock - g_noPromptSince > 20) {
+            g_saidNoPrompt = true;
+            LOG("the camera updates, but the camera menu hasn't asked for its prompts in 20 s (normal until the camera "
+                "menu is opened)");
+        }
+    }
+    g_seenUpdates = updates;
+    g_seenAdded = added;
+    g_seenPicks = picks;
+    g_seenOn = on;
+    g_seenOff = off;
+    g_seenBlinks = blinks;
+    const uint32_t applied = g_fovApplied.exchange(0);
+    if (applied && int(applied) != g_lastFovLogged.load()) {
+        g_lastFovLogged.store(int(applied));
+        if (!g_saidFov) {
+            g_saidFov = true;
+            LOG("FOV applied to the camera");
+        }
+        DEBUG("FOV %u (%s, %s)", applied & 0xFF, (applied & 0x100) ? "first person" : "third person",
+              (applied & 0x200) ? "in a vehicle" : "on foot");
+    }
+
+    // Once a second: settings, the host's FOV slider, and whether the host took over the camera code.
+    if (g_clock < g_nextPoll) return;
+    g_nextPoll = g_clock + 1.0;
+    readSettings(false);
+    pollHostFov();
+    if (g_fpOn && hostOwnsFirstPerson()) {
+        g_hostFp = true;
+        LOG("the host switched on its own first-person view; this fix leaves first person to it");
+        stopFirstPerson(false);
+    }
+    if (g_fovOn && hostOwnsFov()) {
+        g_hostFov = true;
+        LOG("the host now sets the camera FOV; this fix leaves the FOV to it");
+        stopFov();
+    }
 }
 
 void stop() {
-    const bool owned = g_owned.load();
-    removeAll();
-    uint8_t* view = g_view.load();
-    if (owned && view) {
-        int pov = 0;
-        if (readI32(view + kPov, pov) && pov == kPovFirst && setPov(view, kPovThird))
-            LOG("first person off (the fix was switched off)");
-    }
-    g_owned.store(false);
-    g_standingDown = false;
+    stopFirstPerson(true);
+    stopFov();
 }
 
 }  // namespace
@@ -335,13 +722,22 @@ void stop() {
 VF_FIX(FirstPerson) = {
     FP_ID,
     "First Person",
-    "The camera-view control goes on to the game's own first-person view after the farthest view.",
-    "0.1.0",
+    "Adds the game's own first-person view to the camera menu, with a field-of-view setting.",
+    "0.2.0",
     true,
-    "; First person on foot: 1 = on, 0 = off.\r\n"
-    "OnFoot=1\r\n"
-    "; First person in vehicles: 1 = on, 0 = off.\r\n"
-    "InVehicles=1\r\n",
+    "; Horizontal field of view at 16:9 in first person: default (90) or 70-120 (70-150 with UnlockFovCap=1).\r\n"
+    "FovOnFoot=default\r\n"
+    "FovInVehicle=default\r\n"
+    "; Third person: default leaves the game's camera alone, or 70-120.\r\n"
+    "FovThirdPerson=default\r\n"
+    "; Third person in vehicles: default uses FovThirdPerson.\r\n"
+    "FovThirdPersonVehicle=default\r\n"
+    "; 1 = allow FOV values up to 150.\r\n"
+    "UnlockFovCap=0\r\n"
+    "; 1 = when the host's own first-person FOV slider is moved while playing, both first-person values follow.\r\n"
+    "FollowHostFov=1\r\n"
+    "; A keyboard key that also switches first person (empty = none).\r\n"
+    "ToggleKey=\r\n",
     fp::start,
     fp::tick,
     fp::stop,

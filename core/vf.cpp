@@ -162,6 +162,9 @@ void debug(const char* tag, const char* fmt, ...) {
     va_end(ap);
 }
 bool debugOn() { return g_debug; }
+static volatile bool g_playerProne = false;
+void setPlayerProne(bool on) { g_playerProne = on; }
+bool playerProne() { return g_playerProne; }
 
 // ---- settings ------------------------------------------------------------------------------------------------------
 namespace {

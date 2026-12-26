@@ -15,16 +15,14 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 | Fix | What it does | On by default |
 |---|---|---|
 | **MoreVehicleStorage** | A roof box adds trunk space. Take the box off and the trunk goes back to normal; nothing in it is lost. | yes |
-| **NoScreenFilter** | Takes off the vignette and the yellow-green colour tint. Film grain, lens effects and heat haze are optional. A key shows the game's own look for comparison. | yes |
+| **NoScreenFilter** | Takes off the vignette and the yellow-green color tint. Film grain, lens effects and heat haze are optional. A key shows the game's own look for comparison. | yes |
 | **QuitGame** | Adds a Quit Game row to the pause menu, with the game's own yes/no confirmation. | yes |
+| **HideStore** | Takes the Store row out of the pause menu. | yes |
 | **NoFlightLimits** | Removes the aircraft height ceiling and the edge-of-map limit. | yes |
-| **Prone** | Hold crouch to go prone, using the game's own prone stance. Crawl, and get up with crouch or jump. | yes |
+| **Prone** | Hold crouch to go prone (the game's crouch-hold prompt becomes "Prone"). Crawl, aim and shoot lying down; get up with crouch or jump. | yes |
 | **NoForcedWalk** | Lets you run and sprint indoors and in shops, and lifts script speed limits outside missions. | yes |
-| **FirstPerson** | Adds the game's first-person camera to the camera-view cycle, on foot and in vehicles. | yes |
+| **FirstPerson** | Adds the game's own first-person camera to the camera menu, keeps it on, and sets its field of view. | yes |
 | **NpcClothing** | Work in progress: will let you buy NPC-only and other-lead clothing in the game's own stores. This version only watches a shop visit and logs how the stock is built; optional experiments are off. | yes |
-
-`fixes/HideStore` is a read-only probe of the pause menu. It isn't built into ViceFixes yet: there is no safe way to hide
-the Store row so far (see its NOTES.md).
 
 **NoFlightLimits warning:** far outside the map the game can crash with a GPU error. Save before you fly far out.
 
@@ -64,15 +62,22 @@ To add a fix: create `fixes\<Fix>\` with one `VF_FIX(<Fix>)` (see `core\vf.h`), 
 
 ## Credits
 
-Every fix here is our own code. Credit to the people whose work made it possible:
+Credit to the people whose work made it possible:
 
 - [VISE](https://github.com/letilav0/VISE) by letilav0 (MIT), the plugin host and its SDK headers.
 - [Realistic Trunks](https://github.com/Tokochev23/realistic-trunks) by Tokochev23 (MIT), the trunk method behind
   MoreVehicleStorage.
 - [Kerosene](https://github.com/ACDevkit/Kerosene) by ACDevkit (MIT), for reading a vehicle's fitted parts.
+- [viceunbound](https://github.com/paulohenriquekavasouza/viceunbound) by paulohenriquekavasouza (MIT), the
+  method and patches behind NoFlightLimits.
 - The openrage native database, for native names and ids.
 
-The fixes were inspired by features other modders made for GTA VI. Each fix's NOTES.md lists the sources it used.
+Several fixes follow the method of a mod that already did it, written as our own code (no code copied):
+[ProneRestored-VI](https://github.com/ItsReaperGirl/ProneRestored-VI) (Prone),
+[NativeFirstPerson](https://github.com/0xAuro/NativeFirstPerson) (FirstPerson),
+[nofilter](https://github.com/keiranross/nofilter) (NoScreenFilter),
+[NativeQuit](https://github.com/0xAuro/NativeQuit) (QuitGame) and
+[RemoveStore](https://github.com/Parkeriscoo/RemoveStore) (HideStore). Each fix's NOTES.md lists the facts and sources it used.
 THIRD_PARTY_NOTICES.txt has the licences.
 
 ## Licence
