@@ -27,6 +27,7 @@ namespace {
 
 // ---- settings ------------------------------------------------------------------------------------------------------
 bool g_confirm = true;
+int g_background = 2;  // the alert picture (VISE page_show background, 0..6)
 char g_label[256] = "Quit Game";
 int g_forceAfterMs = 15000;
 
@@ -207,7 +208,7 @@ bool askOnAlert() {
         return false;
     }
     uint64_t handle = 0;
-    const vise_status_t st = ui.page_show(ui.ctx, kHeading, kBody, kButtons, 2, 0, 0, &handle);
+    const vise_status_t st = ui.page_show(ui.ctx, kHeading, kBody, kButtons, 2, 0, uint32_t(g_background), &handle);
     if (st != VISE_OK || !handle) {
         if (!g_saidNoPage) {
             const char* why = nullptr;
@@ -248,6 +249,8 @@ bool start() {
         return false;
     }
     g_confirm = vf::iniBool(QG_ID, "Confirm", true);
+    g_background = vf::iniInt(QG_ID, "AlertBackground", 2);
+    if (g_background < 0 || g_background > 6) g_background = 2;
     char label[256];
     vf::iniString(QG_ID, "Label", "Quit Game", label, sizeof(label));
     if (validLabel(label)) {
@@ -365,10 +368,12 @@ VF_FIX(QuitGame) = {
     QG_ID,
     "Quit Game",
     "Adds a Quit Game row to the pause menu that asks first, then closes the game cleanly.",
-    "0.1.1",
+    "0.1.2",
     true,
     "; Ask on the game's alert screen before quitting (1), or quit as soon as the row is picked (0).\r\n"
     "Confirm=1\r\n"
+    "; Picture behind the quit alert: 1 to 6 (the game's own alert pictures), 0 = none (the alert is hard to read).\r\n"
+    "AlertBackground=2\r\n"
     "; The row's text in the pause menu.\r\n"
     "Label=Quit Game\r\n"
     "; Seconds to let the game close itself before the process is ended anyway. 0 = never force it.\r\n"

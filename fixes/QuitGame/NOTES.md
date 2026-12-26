@@ -116,3 +116,10 @@ Install `QuitGame.asi` (or `ViceFixes.asi`) in VISE's plugins folder and set `De
 | VODKA (skuza_vodka, larpcity_larp): `WM_CLOSE\|ExitProcess\|TerminateProcess\|quit\|shutdown` | ~50 | `lifecycle.rs`: a close on the title window → `end_title` → suspend routines (1 s) → `drain_saves` → `TerminateProcess` |
 | PortWatch `/api/lab/mods` (389 mods), regex hide/remove row, quit/exit game, alert, confirm | 47 | HexAbyss/vice-patch (MIT): Exit game row, posts `WM_CLOSE`, ends the process after 10 s, draws its own question. Confirms the close path, nothing copied. Skip Checkpoint uses pick-twice confirmation |
 | Clean-room list | n/a | None of the listed projects or their local clones were opened |
+
+## 0.1.2: the alert background
+
+In game the quit alert came up white with its text barely readable: `page_show` was called with background 0, which is
+"no picture", so the game drew no backdrop. The last argument picks one of the game's own alert pictures (1 to 6, VISE
+checks `background > 6`). 0.1.2 uses 2 by default (`AlertBackground=2`), the same default NativeQuit uses
+(fact from its `alert_background` setting; no code copied).
