@@ -968,6 +968,8 @@ void backSeatTick(double dtIn) {
         hideButton();
 }
 
+bool backSeatPromptShown() { return g_running && g_button.id != 0; }
+
 void backSeatStop() {
     if (!g_running) return;
     g_running = false;

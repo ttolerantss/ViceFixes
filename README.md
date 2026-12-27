@@ -14,8 +14,9 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 
 | Fix | What it does | On by default |
 |---|---|---|
-| **MoreVehicleStorage** | A roof box adds trunk space, and bags you carry go on the back seats (one per seat, put in and taken out at the back doors). Take the box off and the trunk goes back to normal; nothing is ever lost. | yes |
+| **MoreVehicleStorage** | A roof box adds trunk space, and bags you carry go on the back seats (one per seat, put in and taken out at the back doors). Behind a car, one button packs the trunk's loot into as few bags as possible. Take the box off and the trunk goes back to normal; nothing is ever lost. | yes |
 | **NoScreenFilter** | Takes off the vignette and the yellow-green color tint. Film grain, lens effects and heat haze are optional. A key shows the game's own look for comparison. | yes |
+| **GasCan** | Refuel a car by hand with the jerry can: stand at the fuel cap and pour. Shows the tank and the can in liters. Electric cars are skipped. | yes |
 | **QuitGame** | Adds a Quit Game row to the pause menu, with the game's own yes/no confirmation. | yes |
 | **HideStore** | Takes the Store row out of the pause menu. | yes |
 | **NoFlightLimits** | Removes the aircraft height ceiling and the edge-of-map limit. | yes |
@@ -23,6 +24,8 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 | **NoForcedWalk** | Lets you run and sprint indoors and in shops, and lifts script speed limits outside missions. | yes |
 | **FirstPerson** | Adds the game's own first-person camera to the camera menu, keeps it on, and sets its field of view. | yes |
 | **NpcClothing** | Sells about 3,800 NPC-only clothing pieces in the game's own clothing stores, next to similar store items. Needs VISE 0.9.9 or newer; on older VISE it does nothing. | yes |
+
+The game's Settings screen holds 8 switches, so QuitGame and HideStore are switched in `ViceFixes.ini` only.
 
 **NoFlightLimits warning:** far outside the map the game can crash with a GPU error. Save before you fly far out.
 
@@ -70,6 +73,8 @@ Credit to the people whose work made it possible:
 - [Kerosene](https://github.com/ACDevkit/Kerosene) by ACDevkit (MIT), for reading a vehicle's fitted parts.
 - [Back-Seat-Bags](https://github.com/ZBGC/Back-Seat-Bags) by ZBGC (MIT), the back-seat bag storage in
   MoreVehicleStorage.
+- [Smart Trunk](https://github.com/jnsdias/smart-trunk) by Jonas, with code from Merge Da Bags by NaveeleaL (MIT),
+  the trunk bag tidying in MoreVehicleStorage.
 - [viceunbound](https://github.com/paulohenriquekavasouza/viceunbound) by paulohenriquekavasouza (MIT), the
   method and patches behind NoFlightLimits.
 - The openrage native database, for native names and ids.
@@ -78,8 +83,9 @@ Several fixes follow the method of a mod that already did it, written as our own
 [ProneRestored-VI](https://github.com/ItsReaperGirl/ProneRestored-VI) (Prone),
 [NativeFirstPerson](https://github.com/0xAuro/NativeFirstPerson) (FirstPerson),
 [nofilter](https://github.com/keiranross/nofilter) (NoScreenFilter),
-[NativeQuit](https://github.com/0xAuro/NativeQuit) (QuitGame) and
-[RemoveStore](https://github.com/Parkeriscoo/RemoveStore) (HideStore). Each fix's NOTES.md lists the facts and sources it used.
+[NativeQuit](https://github.com/0xAuro/NativeQuit) (QuitGame),
+[RemoveStore](https://github.com/Parkeriscoo/RemoveStore) (HideStore) and
+[VI-Gas-Can-Refuel](https://github.com/marksam95/VI-Gas-Can-Refuel) (GasCan). Each fix's NOTES.md lists the facts and sources it used.
 THIRD_PARTY_NOTICES.txt has the licences.
 
 ## Licence

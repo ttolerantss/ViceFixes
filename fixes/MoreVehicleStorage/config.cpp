@@ -59,6 +59,13 @@ void loadConfig() {
     g_cfg.sideReach = vf::iniFloat(MVS_ID, "SideReach", g_cfg.sideReach);
     g_cfg.animation = vf::iniBool(MVS_ID, "DoorAnimation", false);
     g_cfg.keepCar = vf::iniBool(MVS_ID, "KeepCar", true);
+
+    g_cfg.tidy = vf::iniBool(MVS_ID, "TidyBags", true);
+    g_cfg.tidyAuto = vf::iniBool(MVS_ID, "TidyAuto", false);
+    g_cfg.tidyShowNothing = vf::iniBool(MVS_ID, "TidyShowNothing", true);
+    g_cfg.tidyMix = vf::iniBool(MVS_ID, "TidyMixKinds", true);
+    g_cfg.tidyMovement = vf::iniBool(MVS_ID, "TidyMovement", true);
+    g_cfg.tidyShortcut = vf::iniBool(MVS_ID, "TidyShortcut", true);
 }
 
 }  // namespace mvs

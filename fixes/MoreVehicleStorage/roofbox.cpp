@@ -11,7 +11,8 @@
 // build 1.0.2.1. What's different here: the size depends on a fitted roof box instead of the vehicle model, and it runs
 // as a VISE plugin (VISE's register_hook) instead of a ViceHook one.
 //
-// Bags on the back seats, the fix's other half, live in backseat.cpp; start/tick/stop here run both.
+// Bags on the back seats live in backseat.cpp and tidying a trunk's loot bags in tidytrunk.cpp; start/tick/stop here
+// run all three.
 #include <windows.h>
 
 #include <algorithm>
@@ -437,6 +438,7 @@ void restoreTiers() {
 
 bool g_roofBox = false;  // the trunk part is running
 bool g_backSeats = false;
+bool g_tidy = false;
 
 bool startRoofBox() {
     if (!largestUpgrade()) {
@@ -457,14 +459,17 @@ bool start() {
     loadConfig();
     g_roofBox = startRoofBox();
     g_backSeats = backSeatStart();
-    if (!g_roofBox && !g_backSeats) {
-        LOG("neither roof boxes nor back seats can run: nothing to do");
+    g_tidy = tidyStart();
+    if (!g_roofBox && !g_backSeats && !g_tidy) {
+        LOG("neither roof boxes, back seats nor trunk tidying can run: nothing to do");
         return false;
     }
     return true;
 }
 
 void stop() {
+    if (g_tidy) tidyStop();
+    g_tidy = false;
     if (g_backSeats) backSeatStop();
     g_backSeats = false;
     if (g_roofBox) {
@@ -521,6 +526,7 @@ void roofBoxTick() {
 void tick(double dt) {
     if (g_roofBox) roofBoxTick();
     if (g_backSeats) backSeatTick(dt);
+    if (g_tidy) tidyTick(dt);
 }
 
 }  // namespace
@@ -529,8 +535,8 @@ void tick(double dt) {
 VF_FIX(MoreVehicleStorage) = {
     MVS_ID,
     "More Vehicle Storage",
-    "A roof box adds trunk space, and bags you carry go on the back seats. Nothing is ever lost.",
-    "0.3.0",
+    "A roof box adds trunk space, bags you carry go on the back seats, and a trunk's loot packs into fewer bags.",
+    "0.4.0",
     true,
     "; More items that count as a roof box, as hex hashes separated by commas (e.g. ExtraBoxItems=6F81E772,DB1AE10B).\r\n"
     "; The roof boxes of the 40 vehicles that have one are built in.\r\n"
@@ -552,7 +558,19 @@ VF_FIX(MoreVehicleStorage) = {
     "; 1: the character tries to open and shut the door by hand (doesn't play in game version 1.0.2.1 yet).\r\n"
     "DoorAnimation=0\r\n"
     "; 1: the game doesn't clear away a car with bags on its seats.\r\n"
-    "KeepCar=1\r\n",
+    "KeepCar=1\r\n"
+    "; Tidy bags: behind your car, A packs the trunk's loot into as few bags as possible (dark when nothing to tidy).\r\n"
+    "TidyBags=1\r\n"
+    "; 1: tidy by itself, when turned on, when the game starts, and when you put a bag into a trunk with another.\r\n"
+    "; Hold RB and tap D-pad down twice to turn it on and off in game (TidyShortcut=1).\r\n"
+    "TidyAuto=0\r\n"
+    "; 0: the prompt only shows when something can be tidied (no dark \"Nothing to tidy\").\r\n"
+    "TidyShowNothing=1\r\n"
+    "; 0: money, narcotics and jewelry never go in one bag, even if that takes more bags.\r\n"
+    "TidyMixKinds=1\r\n"
+    "; 1: your character goes through the bags when you tidy an open trunk.\r\n"
+    "TidyMovement=1\r\n"
+    "TidyShortcut=1\r\n",
     mvs::start,
     mvs::tick,
     mvs::stop,

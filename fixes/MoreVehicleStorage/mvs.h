@@ -32,6 +32,14 @@ struct Config {
     float sideReach = 0.90f; // how far from the car's side you can stand (m)
     bool animation = false;  // let the character open/shut the door by hand (doesn't play in 1.0.2.1)
     bool keepCar = true;     // the game doesn't clear away a car (or bag) with bags on its seats
+
+    // Tidying the loot bags in a trunk (TidyBags=)
+    bool tidy = true;
+    bool tidyAuto = false;        // tidy by itself: when turned on, when the game starts, when a bag goes into a trunk
+    bool tidyShowNothing = true;  // a dark "Nothing to tidy" prompt while nothing can be freed
+    bool tidyMix = true;          // mix money, narcotics and jewelry when that frees a bag
+    bool tidyMovement = true;     // the character goes through the bags at an open trunk
+    bool tidyShortcut = true;     // hold RB and tap D-pad down twice: the automatic on/off
 };
 const Config& cfg();
 void loadConfig();
@@ -41,6 +49,12 @@ int largestUpgrade();  // the biggest trunk any setting asks for (0: none)
 bool backSeatStart();
 void backSeatTick(double dt);
 void backSeatStop();
+bool backSeatPromptShown();  // the walk-up prompt at a back door is up now
+
+// Tidying a trunk's loot bags (tidytrunk.cpp). start: false if it can't run (logged). tick/stop: script thread.
+bool tidyStart();
+void tidyTick(double dt);
+void tidyStop();
 
 // The CVehicle of a script vehicle (the game's own resolver), 0 if none.
 uint64_t vehiclePtr(const vf::Entity& veh);
