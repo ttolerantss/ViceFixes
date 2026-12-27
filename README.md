@@ -24,8 +24,9 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 | **NoForcedWalk** | Lets you run and sprint indoors and in shops, and lifts script speed limits outside missions. | yes |
 | **FirstPerson** | Adds the game's own first-person camera to the camera menu, keeps it on, and sets its field of view. | yes |
 | **NpcClothing** | Sells about 3,800 NPC-only clothing pieces in the game's own clothing stores, next to similar store items. Needs VISE 0.9.9 or newer; on older VISE it does nothing. | yes |
+| **JacketRestore** | Puts your jacket back on when you take body armor off. Works for Jason and Lucia, and for the companion when they're with you. | yes |
 
-The game's Settings screen holds 8 switches, so QuitGame and HideStore are switched in `ViceFixes.ini` only.
+The game's Settings screen holds 8 switches, so QuitGame, HideStore and JacketRestore are switched in `ViceFixes.ini` only.
 
 **NoFlightLimits warning:** far outside the map the game can crash with a GPU error. Save before you fly far out.
 
@@ -77,6 +78,8 @@ Credit to the people whose work made it possible:
   the trunk bag tidying in MoreVehicleStorage.
 - [viceunbound](https://github.com/paulohenriquekavasouza/viceunbound) by paulohenriquekavasouza (MIT), the
   method and patches behind NoFlightLimits.
+- [Auto Jacket Restore](https://github.com/kAly-59/auto-jacket-restore) by kAly (MIT), the jacket restoration behind
+  JacketRestore.
 - The openrage native database, for native names and ids.
 
 Several fixes follow the method of a mod that already did it, written as our own code (no code copied):

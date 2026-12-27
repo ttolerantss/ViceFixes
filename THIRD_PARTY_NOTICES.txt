@@ -48,6 +48,13 @@ fixes/MoreVehicleStorage/tidytrunk.cpp
   (https://github.com/jnsdias/smart-trunk, commit 156910c), whose inventory code and loot sizes are adapted from Merge Da
   Bags by NaveeleaL. MIT licensed; its licence is below.
 
+fixes/JacketRestore/jacket_restore.cpp, fixes/JacketRestore/jacket_sigs.inc
+  Jacket restoration (reading the MetaPed outfit from the component pools, the item key rebuild, the item database,
+  pack and exclusion checks, the asset request, residency and equip calls with their addresses and code bytes for
+  build 1.0.2.1, companion detection, the timings and the order of every step) is ported, with changes, from Auto
+  Jacket Restore by kAly (https://github.com/kAly-59/auto-jacket-restore, v1.1.2, commit bcc5699). MIT licensed; its
+  licence is below.
+
 ------------------------------------------------------------------------------
 Realistic Trunks licence
 
@@ -155,6 +162,31 @@ MIT License
 
 Copyright (c) 2026 NaveeleaL (Merge Da Bags)
 Copyright (c) 2026 Jonas (Smart Trunk)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------------
+Auto Jacket Restore licence
+
+MIT License
+
+Copyright (c) 2026 kAly
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
