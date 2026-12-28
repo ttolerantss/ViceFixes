@@ -1,4 +1,6 @@
-<!-- hero banner: <p align="center"><img src="assets/hero.webp" alt="Vice Fixes" width="100%"></p> -->
+<p align="center">
+  <img src="assets/hero.webp" alt="Vice Fixes" width="100%">
+</p>
 
 <p align="center">
   <a href="https://github.com/ttolerantss/ViceFixes/releases/latest"><img src="https://img.shields.io/github/v/release/ttolerantss/ViceFixes?style=flat-square&amp;label=release&amp;color=ff8ab5&amp;labelColor=1b1829" alt="Latest release"></a>
