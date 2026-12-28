@@ -1,14 +1,28 @@
-# ViceFixes
+<!-- hero banner: <p align="center"><img src="assets/hero.webp" alt="Vice Fixes" width="100%"></p> -->
 
-Small fixes for GTA VI, as VISE plugins. Install them all as one plugin, or pick only the ones you want.
+<p align="center">
+  <a href="https://github.com/ttolerantss/ViceFixes/releases/latest"><img src="https://img.shields.io/github/v/release/ttolerantss/ViceFixes?style=flat-square&amp;label=release&amp;color=ff8ab5&amp;labelColor=1b1829" alt="Latest release"></a>
+  <a href="https://github.com/ttolerantss/ViceFixes/releases"><img src="https://img.shields.io/github/downloads/ttolerantss/ViceFixes/total?style=flat-square&amp;label=downloads&amp;color=5fae6e&amp;labelColor=1b1829" alt="Downloads"></a>
+  <a href="#what-you-need"><img src="https://img.shields.io/badge/GTA%20VI-1.0.2.1-7a45c4?style=flat-square&amp;labelColor=1b1829" alt="GTA VI 1.0.2.1"></a>
+  <a href="#launchers"><img src="https://img.shields.io/badge/runs%20on-VODKA%20%7C%20Tequila-22b8cd?style=flat-square&amp;labelColor=1b1829" alt="Runs on VODKA and Tequila"></a>
+  <a href="https://github.com/letilav0/VISE"><img src="https://img.shields.io/badge/VISE-1.x-2a7fff?style=flat-square&amp;labelColor=1b1829" alt="VISE 1.x"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-efb73e?style=flat-square&amp;labelColor=1b1829" alt="MIT license"></a>
+</p>
 
-- **ViceFixes.asi**: every fix in one plugin, with one settings file. Each fix can be switched on or off.
+# Vice Fixes
+
+**The small things, fixed.** Vice Fixes is a set of fixes and quality-of-life changes for the PC-playable build of GTA VI: sprint indoors, go prone, play in first person, quit from the pause menu, more trunk space, refuel with a jerry can, and more.
+
+Install them all as one plugin, or pick only the ones you want:
+
+- **ViceFixes.asi**: every fix in one plugin, with one settings file. Each fix can be switched on or off in the game's own Settings screen.
 - **&lt;Fix&gt;.asi**: one fix on its own, with its own settings file.
 
 If you install both, each fix runs only once: whichever plugin loads first runs it, and the other leaves it alone.
 
-> **Status: early.** Some fixes have been seen working in the game, others not yet. Each fix's NOTES.md says what is
-> confirmed and what is still a guess.
+> **Early release.** Most fixes have been seen working in the game, some not yet. See [Launchers](#launchers) and [Known limits](#known-limits). Each fix's NOTES.md says what is confirmed and what is still a guess.
+
+**[Download the latest release](https://github.com/ttolerantss/ViceFixes/releases/latest)**
 
 ## The fixes
 
@@ -28,23 +42,30 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 
 The game's Settings screen holds 8 rows: the Vice Fixes section has 7 switches and a "First Person FOV" row that opens a page to set the first-person field of view. NpcClothing, QuitGame, HideStore and JacketRestore are switched in `ViceFixes.ini` only.
 
-**NoFlightLimits warning:** far outside the map the game can crash with a GPU error. Save before you fly far out.
-
 ## Launchers
 
-| | Tequila Classic | Tequila native |
-|---|---|---|
-| **QuitGame, HideStore, NoForcedWalk, Prone** | seen working | not tested |
-| **FirstPerson** | seen working; the view sometimes sits too low | not tested |
-| **NoScreenFilter** | runs and holds its values | not tested |
-| **MoreVehicleStorage, GasCan, NoFlightLimits, JacketRestore** | load, not tried out | not tested |
-| **NpcClothing** | not tested | not tested |
+The same `ViceFixes.asi` works in both launchers.
 
-ViceFixes is made for VODKA as well. The build with Tequila support has not been run there yet.
+| | VODKA | Tequila Classic | Tequila native |
+|---|---|---|---|
+| **QuitGame, HideStore, NoForcedWalk, Prone, FirstPerson** | seen working | seen working | not tested |
+| **NoScreenFilter, NoFlightLimits** | seen working | runs and holds its values | not tested |
+| **MoreVehicleStorage, GasCan, JacketRestore** | seen working | loads, not tried out | not tested |
+| **NpcClothing** | being tested | not tested | not tested |
+
+"Seen working" on VODKA was with an earlier build; the current release hasn't been run there yet.
+
+## Known limits
+
+- **FirstPerson:** the view sometimes sits at chest height (walking, aiming, on scooters). Being looked into.
+- **Back seats:** the bag goes straight onto the seat, with no placing motion.
+- **Settings screen:** it holds 8 rows, so NpcClothing, QuitGame, HideStore and JacketRestore are switched in `ViceFixes.ini` only.
+- **NoFlightLimits:** far outside the map the game can crash with a GPU error. Save before you fly far out.
+- Only game build 1.0.2.1. On any other build, the fixes that use addresses switch themselves off.
 
 ## What you need
 
-- GTA VI, Xbox Series build **1.0.2.1**, running on PC through VODKA or Tequila (Classic, or its native version, where the game image is mapped a little larger), or another runner that loads VISE plugins.
+- GTA VI, Xbox Series build **1.0.2.1**, running on PC through VODKA or Tequila (Classic or native), or another runner that loads VISE plugins.
 - [VISE](https://github.com/letilav0/VISE). MoreVehicleStorage, NoForcedWalk and FirstPerson need VISE ABI 1.6 or newer for
   hooks. NoScreenFilter needs VISE 0.4.0 or newer.
 
@@ -53,7 +74,9 @@ On any other game build, the fixes that use addresses switch themselves off and 
 ## Install
 
 1. Close the game.
-2. Copy `ViceFixes.asi`, or only the fix `.asi` files you want, into your runner's `plugins` folder.
+2. Copy `ViceFixes.asi`, or only the fix `.asi` files you want, into the launcher's `plugins` folder:
+   - **VODKA:** `%LOCALAPPDATA%\VODKA\plugins`
+   - **Tequila:** the `plugins` folder next to `tequila.exe`
 3. Start the game. Each plugin writes its `.ini` and `.log` next to itself on first start.
 
 To uninstall, delete the `.asi`, `.ini` and `.log` files.
@@ -64,7 +87,7 @@ Each fix has its own `[<Fix>]` section in the ini, with `Enabled=` and its own s
 file. A new fix gets its section added when you update; your values are kept.
 
 You can also switch fixes on and off while playing, in the game's own **Settings** screen (pause menu → Settings), in the
-**ViceFixes** section. A change takes effect when you go back to the game. Settings with numbers or keys stay in the ini.
+**Vice Fixes** section. A change takes effect when you go back to the game. Settings with numbers or keys stay in the ini.
 The VISE menu (**Extensions & Custom Menus → ViceFixes**) has the same switches.
 
 `DebugLog=1` in the `[ViceFixes]` section writes more detail to the log. Please include that log when you report a problem.
@@ -101,8 +124,8 @@ Several fixes follow the method of a mod that already did it, written as our own
 [NativeQuit](https://github.com/0xAuro/NativeQuit) (QuitGame),
 [RemoveStore](https://github.com/Parkeriscoo/RemoveStore) (HideStore) and
 [VI-Gas-Can-Refuel](https://github.com/marksam95/VI-Gas-Can-Refuel) (GasCan). Each fix's NOTES.md lists the facts and sources it used.
-THIRD_PARTY_NOTICES.txt has the licences.
+THIRD_PARTY_NOTICES.txt has the licenses.
 
-## Licence
+## License
 
 MIT, see LICENSE. Not affiliated with Rockstar Games or Take-Two. No game files are included.
