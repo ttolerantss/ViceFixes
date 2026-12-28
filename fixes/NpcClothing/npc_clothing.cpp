@@ -81,6 +81,10 @@ constexpr uint64_t kViseStoreAdd = 0x5649534553544941ull;   // VISE::_STORE_ITEM
 constexpr uint64_t kViseStoreShow = 0x5649534553545348ull;  // VISE::_STORE_ITEM_SHOW (item, on) -> 1 / 0 / -1
 constexpr uint64_t kViseSetName = 0x56495345494E414Dull;    // VISE::_ITEM_SET_NAME (item, words*) -> 1
 constexpr uint64_t kVisePreload = 0x5649534549505245ull;    // VISE::_ITEM_INFO_PRELOAD (item, template) -> 1 / 0 / -1
+constexpr uint64_t kViseMemory = 0x564953454D454D47ull;     // VISE::_GAME_MEMORY () -> MB of game memory free, -1 unknown
+// VISE holds 256 mod items in all (vise_core native_items.cpp max_items), shared with every other VISE mod, and every
+// item it lists copies game tables. 3,700 pieces at once ran the game out of memory (1.1.0, 12-27), so we add few.
+constexpr int kViseItemRoom = 256;
 
 bool viseHas(const char* name) {
     const vise_host_api_v1* h = vf::host();
@@ -176,8 +180,10 @@ struct Config {
     bool free = false;
     bool names = true;
     bool men = true, women = true;
-    int perTick = 24;
+    int perTick = 2;
     int maxPins = 32;
+    int maxPieces = 40;
+    int memoryFloor = 400;
 };
 Config g_cfg;
 
@@ -194,6 +200,9 @@ uint8_t g_state[kPieceCount];           // kept across stop/start: VISE's record
 uint8_t g_tries[kPieceCount];
 bool g_preloaded[kPieceCount];
 bool g_viseFault = false;
+bool g_halted = false;      // stopped adding for the session (memory low, VISE full or the piece limit)
+int g_refusedRun = 0;       // records refused in a row
+int g_taken[3] = {};        // pieces VISE took, by body (1 men, 2 women)
 bool g_sessionStarted = false;
 int g_cursor = 0;
 ULONGLONG g_nextPass = 0;
@@ -215,8 +224,14 @@ bool advance(int i) {
         if (n.retInt() != 1) {
             g_state[i] = kRefused;
             DBG("record for %08X (%s) refused (stand-in %08X)", p.item, p.name, p.stand);
+            if (++g_refusedRun >= 6) {
+                g_halted = true;
+                LOG("VISE refused 6 pieces in a row (its 256 mod items are likely taken); no more pieces this session");
+            }
             return true;
         }
+        g_refusedRun = 0;
+        ++g_taken[p.body == 2 ? 2 : 1];
         vf::Native k;
         k.arg(uint64_t(p.item));
         if (k.call(kViseOwnKit) && k.retInt() != 1) DBG("own kit for %08X answered %d", p.item, k.retInt());
@@ -289,10 +304,33 @@ void summary() {
     if (waiting) LOG("  %d pieces not added yet (VISE not ready); asked again", waiting);
 }
 
+// Room for one more new piece of this body? Both bodies wanted: each gets half the limit.
+bool roomFor(const Piece& p) {
+    const int both = g_cfg.men && g_cfg.women;
+    const int cap = both ? (g_cfg.maxPieces + (p.body == 1 ? 1 : 0)) / 2 : g_cfg.maxPieces;
+    return g_taken[p.body == 2 ? 2 : 1] < cap;
+}
+
+// False (and adding stops for the session) when the game's memory is below the floor.
+bool memoryOk() {
+    vf::Native n;
+    if (!n.call(kViseMemory)) return true;  // no such native: rely on the piece limit
+    const int mb = n.retInt();
+    if (mb < 0 || mb >= g_cfg.memoryFloor) return true;
+    g_halted = true;
+    LOG("game memory is down to %d MB (floor %d MB): no more NPC pieces this session", mb, g_cfg.memoryFloor);
+    return false;
+}
+
 void registerTick() {
     if (g_viseFault) return;
     const ULONGLONG now = GetTickCount64();
     if (now < g_nextPass) return;
+    static ULONGLONG nextMemory = 0;
+    if (!g_halted && now >= nextMemory) {
+        nextMemory = now + 500;
+        memoryOk();
+    }
     int budget = g_cfg.perTick;
     bool left = false;
     while (budget > 0 && g_cursor < kPieceCount) {
@@ -301,6 +339,10 @@ void registerTick() {
         if (s == kOnSale || s == kRefused || s == kSkipped) continue;
         if (!wanted(kPieces[i])) {
             g_state[i] = kSkipped;
+            continue;
+        }
+        if (s == kPending && (g_halted || !roomFor(kPieces[i]))) {
+            g_state[i] = kSkipped;  // not new pieces past the limit; ones already in VISE still go on sale
             continue;
         }
         --budget;
@@ -1030,9 +1072,14 @@ bool start() {
     g_cfg.names = vf::iniBool(NC_ID, "Names", true);
     g_cfg.men = vf::iniBool(NC_ID, "MensPieces", true);
     g_cfg.women = vf::iniBool(NC_ID, "WomensPieces", true);
-    g_cfg.perTick = vf::iniInt(NC_ID, "PiecesPerFrame", 24);
+    g_cfg.perTick = vf::iniInt(NC_ID, "PiecesPerFrame", 2);
     if (g_cfg.perTick < 1) g_cfg.perTick = 1;
-    if (g_cfg.perTick > 200) g_cfg.perTick = 200;
+    if (g_cfg.perTick > 8) g_cfg.perTick = 8;
+    g_cfg.maxPieces = vf::iniInt(NC_ID, "MaxPieces", 40);
+    if (g_cfg.maxPieces < 1) g_cfg.maxPieces = 1;
+    if (g_cfg.maxPieces > kViseItemRoom - 56) g_cfg.maxPieces = kViseItemRoom - 56;  // leave room for other VISE mods
+    g_cfg.memoryFloor = vf::iniInt(NC_ID, "MemoryFloorMB", 400);
+    if (g_cfg.memoryFloor < 150) g_cfg.memoryFloor = 150;
     g_cfg.maxPins = vf::iniInt(NC_ID, "MaxKitPins", 32);
     if (g_cfg.maxPins < 4) g_cfg.maxPins = 4;
     if (g_cfg.maxPins > kPinCap) g_cfg.maxPins = kPinCap;
@@ -1071,8 +1118,8 @@ bool start() {
         g_passes = 0;
         g_nextPass = 0;
         g_summaryDone = false;
-        LOG("%s %d NPC pieces to the clothing stores (%s%s%s), %d%% of the default prices%s", g_sessionStarted ? "putting back" : "adding",
-            kPieceCount, g_cfg.men ? "men's" : "", g_cfg.men && g_cfg.women ? " and " : "", g_cfg.women ? "women's" : "",
+        LOG("%s up to %d of %d NPC pieces to the clothing stores (%s%s%s), %d%% of the default prices%s", g_sessionStarted ? "putting back" : "adding",
+            g_cfg.maxPieces, kPieceCount, g_cfg.men ? "men's" : "", g_cfg.men && g_cfg.women ? " and " : "", g_cfg.women ? "women's" : "",
             g_cfg.pricePercent, g_cfg.free ? " (free)" : "");
         g_sessionStarted = true;
     }
@@ -1122,9 +1169,9 @@ void stop() {
 VF_FIX(NpcClothing) = {
     NC_ID,
     "NPC clothing in shops",
-    "Clothing stores also sell clothes that only NPCs wear, on the racks of their kind. Needs VISE 0.9.9 or newer.",
-    "0.2.0",
-    true,
+    "Clothing stores also sell a selection of clothes that only NPCs wear, on the racks of their kind. Needs VISE 0.9.9 or newer.",
+    "0.3.0",
+    false,
     "; Prices of NPC pieces, in percent of the default price for their kind (tops $35, jeans $65, shoes $85 ...).\r\n"
     "PricePercent=100\r\n"
     "; 1: NPC pieces are free.\r\n"
@@ -1134,8 +1181,13 @@ VF_FIX(NpcClothing) = {
     "; Which NPC pieces: men's (for Jason) and women's (for Lucia).\r\n"
     "MensPieces=1\r\n"
     "WomensPieces=1\r\n"
-    "; How many pieces are added per frame at the start of a session (1-200).\r\n"
-    "PiecesPerFrame=24\r\n"
+    "; How many NPC pieces go on sale per session. VISE holds 256 mod items in all, shared with other VISE mods,\r\n"
+    "; and each piece costs game memory: thousands at once crashed the game. Split between men's and women's (1-200).\r\n"
+    "MaxPieces=40\r\n"
+    "; Adding stops for the session when the game's free memory drops below this many MB (150 or more).\r\n"
+    "MemoryFloorMB=400\r\n"
+    "; How many pieces are added per frame at the start of a session (1-8).\r\n"
+    "PiecesPerFrame=2\r\n"
     "; How many NPC kits are kept loaded at once for the open rack and the pieces you wear (4-64).\r\n"
     "MaxKitPins=32\r\n"
     "; The following only act with DebugLog=1 (shop probe).\r\n"

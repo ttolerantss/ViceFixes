@@ -107,3 +107,20 @@ Settings (`[NpcClothing]`): `PricePercent=100`, `Free=0`, `Names=1`, `MensPieces
    On again: they're back after a few seconds.
 8. Send `ViceFixes.log` and `vise.log` if anything looks wrong; with `DebugLog=1` the probe adds a capture of each shop
    visit (it now also counts NPC pieces among the items the shop asked about).
+
+## 0.3.0: the crash with all pieces (12-27)
+
+The first run on VISE 1.1.0 tried all ~3,760 pieces and the game closed itself (0x80000003) about 9 seconds in, with game
+memory falling 333, 125, 59 of 1161 MB between VISE's UI data batches. From the VISE 1.1.0 source:
+
+- `native_items.cpp` holds at most 256 mod items (`max_items`), for every VISE mod together. Pieces past that are
+  refused, which is the ~3,490 "record refused" lines.
+- Every listed item copies game tables: the UI data table (~22,600 entries of 0x30 bytes) is copied once per batch
+  every 250 ms, and the old copy waits 10 passes before it is freed; the rack list arrays are copied per item and the old
+  ones are kept, since game code may still point into them.
+
+So 0.3.0 is off by default, adds at most `MaxPieces` (40, split men's/women's, at most 200), two per frame, stops for the
+session when `VISE::_GAME_MEMORY` reports less than `MemoryFloorMB` (400), and stops after 6 refused records in a row.
+
+Tests: switch it on with `MaxPieces=40`; the log should say how many went on sale and the game memory should stay well
+above the floor (VISE's log prints it after each batch). Then try a clothing store.
