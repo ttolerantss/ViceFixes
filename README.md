@@ -7,8 +7,8 @@ Small fixes for GTA VI, as VISE plugins. Install them all as one plugin, or pick
 
 If you install both, each fix runs only once: whichever plugin loads first runs it, and the other leaves it alone.
 
-> **Status: early.** Every fix builds, but none has been tested in game yet. Each fix's NOTES.md says what is confirmed and
-> what is still a guess.
+> **Status: early.** Some fixes have been seen working in the game, others not yet. Each fix's NOTES.md says what is
+> confirmed and what is still a guess.
 
 ## The fixes
 
@@ -29,6 +29,18 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 The game's Settings screen holds 8 rows: the Vice Fixes section has 7 switches and a "First Person FOV" row that opens a page to set the first-person field of view. NpcClothing, QuitGame, HideStore and JacketRestore are switched in `ViceFixes.ini` only.
 
 **NoFlightLimits warning:** far outside the map the game can crash with a GPU error. Save before you fly far out.
+
+## Launchers
+
+| | Tequila Classic | Tequila native |
+|---|---|---|
+| **QuitGame, HideStore, NoForcedWalk, Prone** | seen working | not tested |
+| **FirstPerson** | seen working; the view sometimes sits too low | not tested |
+| **NoScreenFilter** | runs and holds its values | not tested |
+| **MoreVehicleStorage, GasCan, NoFlightLimits, JacketRestore** | load, not tried out | not tested |
+| **NpcClothing** | not tested | not tested |
+
+ViceFixes is made for VODKA as well. The build with Tequila support has not been run there yet.
 
 ## What you need
 
