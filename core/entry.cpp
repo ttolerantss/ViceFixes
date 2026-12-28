@@ -310,7 +310,8 @@ void stopFix(Slot& s) {
     vf::log(s.fix->id, "stopped");
 }
 
-// A fix whose tick takes more than 4 ms is named in the log (at most once every 10 s per fix): the game waits for it.
+// A fix whose tick takes more than 4 ms is named in the log (at most once every 10 s per fix, but always over 50 ms):
+// the game waits for it.
 void reportSlow(Slot& s, long long ticks) {
     static LARGE_INTEGER freq{};
     if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -318,7 +319,7 @@ void reportSlow(Slot& s, long long ticks) {
     if (ms > s.slowestMs) s.slowestMs = ms;
     if (ms < 4.0) return;
     const ULONGLONG now = GetTickCount64();
-    if (now - s.lastSlowLog < 10000) return;
+    if (now - s.lastSlowLog < 10000 && ms < 50.0) return;  // a frame over 50 ms is always named
     s.lastSlowLog = now;
     vf::log(nullptr, "slow: %s took %.1f ms in one frame (slowest so far %.1f ms)", s.fix->id, ms, s.slowestMs);
 }

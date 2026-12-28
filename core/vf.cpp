@@ -286,7 +286,33 @@ uint64_t gameBase() {
 
 uint32_t gameImageSize() { return gameBase() ? g_size : 0; }
 
-bool readMem(const void* at, void* out, size_t n) { return at && copyBytes(at, out, n); }
+// Asked of Windows before a read, so a bad address is turned down without a fault. Faults are caught all the same, but
+// each one goes through every exception handler in the game (the host's, other plugins'), which can take milliseconds
+// and lands in their crash logs. The last readable range is kept per thread, since most reads fall in the same one.
+bool readableRange(uintptr_t from, size_t n) {
+    thread_local uintptr_t okFrom = 0, okTo = 0;
+    const uintptr_t to = from + n;
+    if (to < from) return false;
+    if (from >= okFrom && to <= okTo) return true;
+    for (uintptr_t p = from; p < to;) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(p), &mi, sizeof(mi)) || mi.State != MEM_COMMIT) return false;
+        if (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+        if (!(mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
+                            PAGE_EXECUTE_WRITECOPY)))
+            return false;
+        const uintptr_t end = reinterpret_cast<uintptr_t>(mi.BaseAddress) + mi.RegionSize;
+        if (p == from) okFrom = reinterpret_cast<uintptr_t>(mi.BaseAddress), okTo = end;
+        p = end;
+    }
+    return true;
+}
+
+bool readMem(const void* at, void* out, size_t n) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(at);
+    if (p < 0x10000 || (p >> 47) != 0 || !readableRange(p, n)) return false;
+    return copyBytes(at, out, n);
+}
 
 bool writeMem(void* at, const void* from, size_t n) {
     if (!at) return false;

@@ -523,10 +523,28 @@ void roofBoxTick() {
     }
 }
 
+// A part that takes over 50 ms in one frame is named in the log (once every 10 s at most), so a long frame can be
+// traced to the roof box, the back seats or tidying.
+template <class F>
+void timed(const char* part, F&& f) {
+    static LARGE_INTEGER freq{};
+    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER a, b;
+    QueryPerformanceCounter(&a);
+    f();
+    QueryPerformanceCounter(&b);
+    const double ms = 1000.0 * double(b.QuadPart - a.QuadPart) / double(freq.QuadPart);
+    static ULONGLONG lastLog = 0;
+    if (ms > 50.0 && GetTickCount64() - lastLog >= 10000) {
+        lastLog = GetTickCount64();
+        LOG("long frame: %s took %.1f ms", part, ms);
+    }
+}
+
 void tick(double dt) {
-    if (g_roofBox) roofBoxTick();
-    if (g_backSeats) backSeatTick(dt);
-    if (g_tidy) tidyTick(dt);
+    if (g_roofBox) timed("roof box", [] { roofBoxTick(); });
+    if (g_backSeats) timed("back seats", [dt] { backSeatTick(dt); });
+    if (g_tidy) timed("tidy", [dt] { tidyTick(dt); });
 }
 
 }  // namespace
