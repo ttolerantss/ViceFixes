@@ -51,6 +51,7 @@ uint64_t gameBase();
 uint32_t gameImageSize();
 inline void* rva(uint64_t offset) { return reinterpret_cast<void*>(gameBase() + offset); }
 bool readMem(const void* at, void* out, size_t n);         // false if the memory can't be read
+bool canRead(const void* at, size_t n);                    // readable right now (no fault, nothing copied)
 bool writeMem(void* at, const void* from, size_t n);        // unprotects the page while writing; false on failure
 bool bytesAre(uint64_t offset, const uint8_t* bytes, size_t n);  // the game image has these bytes at offset
 

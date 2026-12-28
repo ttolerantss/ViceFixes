@@ -190,22 +190,9 @@ uint32_t joaat(const char* s) {
     return h;
 }
 
-// Committed, readable memory, asked of Windows (a read that faults is logged by VODKA as an exception).
-bool memOk(const void* at, size_t n) {
-    uint64_t p = uint64_t(at);
-    if (p < 0x10000 || p > 0x7FFFFFFFFFFFull) return false;
-    const uint64_t end = p + n;
-    while (p < end) {
-        MEMORY_BASIC_INFORMATION m{};
-        if (!VirtualQuery(reinterpret_cast<void*>(p), &m, sizeof(m)) || m.State != MEM_COMMIT) return false;
-        if (m.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
-        if (!(m.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                           PAGE_EXECUTE_WRITECOPY)))
-            return false;
-        p = uint64_t(m.BaseAddress) + m.RegionSize;
-    }
-    return true;
-}
+// Readable memory, asked without a fault (a read that faults is logged by the host as an exception). vf::canRead is
+// quick; VirtualQuery, used here before, costs milliseconds inside the game's big heaps.
+bool memOk(const void* at, size_t n) { return vf::canRead(at, n); }
 
 template <typename T>
 T at(const void* base, size_t off) {

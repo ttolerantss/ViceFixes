@@ -286,32 +286,58 @@ uint64_t gameBase() {
 
 uint32_t gameImageSize() { return gameBase() ? g_size : 0; }
 
-// Asked of Windows before a read, so a bad address is turned down without a fault. Faults are caught all the same, but
-// each one goes through every exception handler in the game (the host's, other plugins'), which can take milliseconds
-// and lands in their crash logs. The last readable range is kept per thread, since most reads fall in the same one.
-bool readableRange(uintptr_t from, size_t n) {
-    thread_local uintptr_t okFrom = 0, okTo = 0;
-    const uintptr_t to = from + n;
-    if (to < from) return false;
-    if (from >= okFrom && to <= okTo) return true;
-    for (uintptr_t p = from; p < to;) {
-        MEMORY_BASIC_INFORMATION mi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(p), &mi, sizeof(mi)) || mi.State != MEM_COMMIT) return false;
-        if (mi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
-        if (!(mi.Protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE |
-                            PAGE_EXECUTE_WRITECOPY)))
-            return false;
-        const uintptr_t end = reinterpret_cast<uintptr_t>(mi.BaseAddress) + mi.RegionSize;
-        if (p == from) okFrom = reinterpret_cast<uintptr_t>(mi.BaseAddress), okTo = end;
-        p = end;
-    }
+// Reads of game memory never fault on a bad address. A fault would be caught, but it goes through every exception
+// handler in the game (the host's, other plugins') first, which takes time and lands in their crash logs.
+// - A read is first done by Windows with ReadProcessMemory: about half a microsecond, and a bad address just fails.
+//   (Not VirtualQuery: inside a big committed heap it walks the page tables to size the region, 1 to 8 ms a call,
+//   which made JacketRestore's twice-a-second outfit reads hold the game up for 100 to 670 ms in one frame.)
+// - Pages read that way are remembered per thread (64 of them); later reads inside them are a plain guarded copy.
+//   A remembered page that has since gone away faults once, is caught, and is forgotten.
+constexpr int kPageSlots = 64;
+thread_local uintptr_t t_pages[kPageSlots] = {};  // page number + 1, at page number % kPageSlots
+
+bool userRange(uintptr_t p, size_t n) { return n && p >= 0x10000 && p + n > p && ((p + n - 1) >> 47) == 0; }
+bool pagesKnown(uintptr_t from, uintptr_t to) {
+    for (uintptr_t pg = from >> 12; pg <= (to - 1) >> 12; ++pg)
+        if (t_pages[pg % kPageSlots] != pg + 1) return false;
     return true;
+}
+void rememberPages(uintptr_t from, uintptr_t to) {
+    for (uintptr_t pg = from >> 12; pg <= (to - 1) >> 12 && pg - (from >> 12) < kPageSlots; ++pg)
+        t_pages[pg % kPageSlots] = pg + 1;
+}
+void forgetPages(uintptr_t from, uintptr_t to) {
+    for (uintptr_t pg = from >> 12; pg <= (to - 1) >> 12 && pg - (from >> 12) < kPageSlots; ++pg)
+        if (t_pages[pg % kPageSlots] == pg + 1) t_pages[pg % kPageSlots] = 0;
 }
 
 bool readMem(const void* at, void* out, size_t n) {
     const uintptr_t p = reinterpret_cast<uintptr_t>(at);
-    if (p < 0x10000 || (p >> 47) != 0 || !readableRange(p, n)) return false;
-    return copyBytes(at, out, n);
+    if (!userRange(p, n)) return false;
+    if (pagesKnown(p, p + n)) {
+        if (copyBytes(at, out, n)) return true;
+        forgetPages(p, p + n);
+        return false;
+    }
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(GetCurrentProcess(), at, out, n, &got) || got != n) return false;
+    rememberPages(p, p + n);
+    return true;
+}
+
+bool canRead(const void* at, size_t n) {
+    const uintptr_t p = reinterpret_cast<uintptr_t>(at);
+    if (!userRange(p, n)) return false;
+    for (uintptr_t q = p; q < p + n; q = (q | 0xFFF) + 1) {  // one byte of each page: access is per page
+        const uintptr_t pg = q >> 12;
+        if (t_pages[pg % kPageSlots] == pg + 1) continue;
+        uint8_t b = 0;
+        SIZE_T got = 0;
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(q), &b, 1, &got) || got != 1)
+            return false;
+        t_pages[pg % kPageSlots] = pg + 1;
+    }
+    return true;
 }
 
 bool writeMem(void* at, const void* from, size_t n) {
