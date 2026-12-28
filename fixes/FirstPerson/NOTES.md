@@ -107,3 +107,19 @@ Use `DebugLog=1` for the detail lines.
 | globals | `+0xA9B3E18`, `+0x98C14E8`, `+0x99FECE8`, `+0x98C14F4`, `+0x98C1580`, `+0x98C1590`, `+0x98C15B4` |
 | view fields | `+0x30/+0x38` hold, `+0x98` pov, `+0xA8`, `+0xD3`, `+0xD4`, `+0xD6`, `+0xD8`, `+0xDE`, `+0xDF`, `+0xE8`, `+0xE9` |
 | director fields | `+0x1D0` FOV, `+0x238`, `+0x258`, `+0x25E`, `+0x270`→`+0x190`, `+0x910`, `+0xBEC`, `+0xBF1`, `+0xBF2` |
+
+## 0.3.0: FOV page in the pause menu, and FOV on top of VODKA's (12-27)
+
+- VODKA's FOV patch at `+0xC6CB20` calls a stub of its own that saves the registers, runs VODKA's FOV code and then
+  `jmp [rip+0]` to `+0xF51CB0` (read from the running game). So our hook on `+0xF51CB0` still runs after VODKA has
+  changed the frame. When the call site's target ends in that jump, the fix keeps its FOV on and sets it after VODKA's
+  (the "frame still has the director's value" check is skipped then, since VODKA already changed it).
+- First-person "default" is VODKA's `first_person_fov` when it has one (112 here), so installing this doesn't change the
+  FOV you had.
+- A "First Person FOV" pause menu row (`FovPauseRow=1`) opens a page: A Wider (+5), X Narrower (-5), Y Default, B Done.
+  It sets both first-person values and saves them in the ini. Handled in the row callback and a watcher thread, since
+  scripts are paused while the pause menu is up (as Quit Game).
+
+Tests: pause menu shows "First Person FOV"; the page shows the current value; Wider/Narrower change the value on the
+page; unpause in first person and the view is wider or narrower; Default goes back to VODKA's value; the ini keeps it
+after a restart.

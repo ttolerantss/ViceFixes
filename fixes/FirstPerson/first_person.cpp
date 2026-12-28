@@ -28,6 +28,8 @@
 #include <cstring>
 
 #include "vf.h"
+#include "vf_internal.h"
+#include "vise_gameui.h"
 
 #pragma intrinsic(_ReturnAddress)
 
@@ -134,6 +136,9 @@ std::atomic<int> g_fovVehicle{0};       // 0 = default (90)
 std::atomic<int> g_fovThird{0};         // 0 = the game's own
 std::atomic<int> g_fovThirdVehicle{0};  // 0 = same as g_fovThird
 std::atomic<bool> g_unlockCap{false};
+std::atomic<int> g_firstDefault{kFovDefault};  // first person "default": the host's slider value when it has one, else 90
+std::atomic<bool> g_hostChain{false};          // the host rewrote the call but jumps on to the game's function
+bool g_fovRow = true;
 int g_toggleKey = 0;
 bool g_followHost = true;
 
@@ -343,7 +348,7 @@ float scaledFov(float native, int horizontal) {
 int wantedFov(bool first, bool inVehicle) {
     if (first) {
         const int v = (inVehicle ? g_fovVehicle : g_fovFoot).load();
-        return v ? v : kFovDefault;
+        return v ? v : g_firstDefault.load();
     }
     const int tv = g_fovThirdVehicle.load();
     if (inVehicle && tv) return tv;
@@ -381,7 +386,7 @@ void publishDetour(uint8_t* frame) {
                     float now = 0;
                     const float to = want ? scaledFov(native, want) : 0.0f;
                     // Only while the frame still has the director's own value: blends and zooms are left alone.
-                    if (to > 0 && rd(lens, now) && now != to && now == native) {
+                    if (to > 0 && rd(lens, now) && now != to && (now == native || g_hostChain.load())) {
                         *lens = to;
                         g_fovApplied.store(uint32_t(want) | (pov == kPovFirst ? 0x100u : 0u) |
                                            (inVehicle ? 0x200u : 0u));
@@ -419,6 +424,7 @@ void readSettings(bool first) {
     g_fovThirdVehicle.store(thirdVeh);
     g_toggleKey = vf::parseKey(vf::iniString(FP_ID, "ToggleKey", "", buf, sizeof(buf)));
     g_followHost = vf::iniBool(FP_ID, "FollowHostFov", true);
+    g_fovRow = vf::iniBool(FP_ID, "FovPauseRow", true);
     if (first || changed) {
         char tp[48] = "the game's own";
         if (third || thirdVeh) snprintf(tp, sizeof(tp), "%d, in vehicles %d", third, thirdVeh ? thirdVeh : third);
@@ -502,7 +508,28 @@ void pollHostFov() {
 
 // ---- start / stop -------------------------------------------------------------------------------------------------------
 bool hostOwnsFirstPerson() { return !callsTo(kBeforePromptsCall, kBeforePrompts) || !callsTo(kAddPromptCall, kAddPrompt); }
-bool hostOwnsFov() { return !callsTo(kPublishCall, kPublish); }
+// A host that rewrote the call site but still jumps on to the game's function at the end (VODKA: its stub saves the
+// registers, runs its own FOV code, then `jmp [rip+0]` to +F51CB0). Our hook there runs after the host's change, so the
+// FOV stays ours to set.
+bool hostChainsToPublish() {
+    uint8_t b[5] = {};
+    if (!vf::readMem(vf::rva(kPublishCall), b, sizeof(b)) || b[0] != 0xE8) return false;
+    int32_t rel = 0;
+    memcpy(&rel, b + 1, 4);
+    const uint64_t stub = reinterpret_cast<uint64_t>(vf::rva(kPublishCall)) + 5 + int64_t(rel);
+    uint8_t c[256] = {};
+    if (!vf::readMem(reinterpret_cast<const void*>(stub), c, sizeof(c))) return false;
+    const uint64_t want = reinterpret_cast<uint64_t>(vf::rva(kPublish));
+    for (size_t i = 0; i + 14 <= sizeof(c); ++i) {
+        if (c[i] == 0xFF && c[i + 1] == 0x25 && !c[i + 2] && !c[i + 3] && !c[i + 4] && !c[i + 5]) {
+            uint64_t to = 0;
+            memcpy(&to, c + i + 6, 8);
+            if (to == want) return true;
+        }
+    }
+    return false;
+}
+bool hostOwnsFov() { return !callsTo(kPublishCall, kPublish) && !hostChainsToPublish(); }
 
 void stopFirstPerson(bool turnOff) {
     g_fpLive.store(false);
@@ -578,6 +605,8 @@ bool startFov() {
         LOG("the host already sets the camera FOV at the same place; the FOV settings are left to the host");
         return false;
     }
+    g_hostChain.store(!callsTo(kPublishCall, kPublish));
+    if (g_hostChain.load()) LOG("the host has its own FOV code at the camera frame and then calls the game's: ours is set after it");
     bool ok = vf::bytesAre(kPublishCall - 8, kPublishArg, sizeof(kPublishArg));
     for (const Check& c : kFovChecks) ok = ok && vf::bytesAre(c.rva, c.bytes, c.n);
     if (!ok) {
@@ -593,6 +622,177 @@ bool startFov() {
     g_fovLive.store(true);
     g_fovOn = true;
     return true;
+}
+
+// ---- the FOV page: a pause menu row that opens an alert page to set the first-person FOV ---------------------------------
+// Scripts are paused while the pause menu is up, so the pick is handled in the row's callback and the page is watched by a
+// thread of ours, as Quit Game does. g_pageLock guards the page state between the callback, that thread and tick.
+SRWLOCK g_pageLock = SRWLOCK_INIT;
+vise_handle_t g_fovEntry{};
+uint64_t g_fovEntryRetry = 0;
+uint64_t g_fovPage = 0;
+uint64_t g_fovPageQuiet = 0;  // picks right after the page closes are the same press
+HANDLE g_fovWatch = nullptr;
+std::atomic<bool> g_fovWatchStop{false};
+constexpr const char* kFovRowLabel = "First Person FOV";
+constexpr const char* kFovButtons[] = {"Wider", "Done", "Narrower", "Default"};  // A, B, X, Y
+constexpr int kFovStep = 5;
+
+int currentFirstFov() {
+    const int v = g_fovFoot.load();
+    return v ? v : g_firstDefault.load();
+}
+
+void fovPageText(char* body, size_t n) {
+    const int foot = currentFirstFov(), veh = g_fovVehicle.load() ? g_fovVehicle.load() : g_firstDefault.load();
+    if (foot == veh)
+        snprintf(body, n, "First-person field of view: %d degrees (on foot and in vehicles). Default is %d, range %d to %d.",
+                 foot, g_firstDefault.load(), kFovMin, fovCap());
+    else
+        snprintf(body, n, "First-person field of view: %d degrees on foot, %d in vehicles. Wider or Narrower sets both. "
+                 "Default is %d, range %d to %d.", foot, veh, g_firstDefault.load(), kFovMin, fovCap());
+}
+
+// Both first-person values to `v` (0 = default), saved in the ini.
+void setFirstFov(int v) {
+    char s[16];
+    if (v) snprintf(s, sizeof(s), "%d", v);
+    else strcpy(s, "default");
+    g_fovFoot.store(v);
+    g_fovVehicle.store(v);
+    vf::iniWrite(FP_ID, "FovOnFoot", s);
+    vf::iniWrite(FP_ID, "FovInVehicle", s);
+    LOG("FOV page: first person set to %s", v ? s : "default");
+}
+
+void closeFovPage() {
+    if (!g_fovPage) return;
+    vf::GameUi ui;
+    if (vf::gameUi(ui) && VF_UI_HAS(ui, page_close)) ui.page_close(ui.ctx, g_fovPage);
+    g_fovPage = 0;
+}
+
+bool showFovPage() {
+    vf::GameUi ui;
+    if (!vf::gameUi(ui) || !VF_UI_HAS(ui, page_show) || !VF_UI_HAS(ui, page_poll) || !VF_UI_HAS(ui, page_close)) {
+        LOG("FOV page: this VISE has no alert pages");
+        return false;
+    }
+    char body[256];
+    fovPageText(body, sizeof(body));
+    uint64_t handle = 0;
+    const vise_status_t st = ui.page_show(ui.ctx, kFovRowLabel, body, kFovButtons, 4, 0, 2, &handle);
+    if (st != VISE_OK || !handle) {
+        LOG("FOV page: the game's alert screen refused it (%s)", vise_status_name(st));
+        return false;
+    }
+    g_fovPage = handle;
+    return true;
+}
+
+// After a change: new text on the open page, or the page again if the press closed it.
+void refreshFovPage() {
+    vf::GameUi ui;
+    char body[256];
+    fovPageText(body, sizeof(body));
+    if (vf::gameUi(ui) && VF_UI_HAS(ui, page_update) && ui.page_update(ui.ctx, g_fovPage, kFovRowLabel, body) == VISE_OK)
+        return;
+    g_fovPage = 0;
+    showFovPage();
+}
+
+// Called with g_pageLock held.
+void pollFovPage() {
+    vf::GameUi ui;
+    int32_t slot = 0;
+    vise_status_t st = VISE_ERR_UNAVAILABLE;
+    if (vf::gameUi(ui) && VF_UI_HAS(ui, page_poll)) st = ui.page_poll(ui.ctx, g_fovPage, &slot);
+    if (st == VISE_OK && (slot == 1 || slot == 3)) {
+        int v = currentFirstFov() + (slot == 1 ? kFovStep : -kFovStep);
+        if (v < kFovMin) v = kFovMin;
+        if (v > fovCap()) v = fovCap();
+        setFirstFov(v == g_firstDefault.load() ? 0 : v);
+        refreshFovPage();
+    } else if (st == VISE_OK && slot == 4) {
+        setFirstFov(0);
+        refreshFovPage();
+    } else if (st == VISE_OK && slot >= 2) {
+        closeFovPage();
+        g_fovPageQuiet = GetTickCount64() + 500;
+    } else if (st == VISE_ERR_NOT_FOUND || st == VISE_ERR_INVALID_ARG || st == VISE_ERR_NOT_SUPPORTED) {
+        g_fovPage = 0;  // closed by the game
+        g_fovPageQuiet = GetTickCount64() + 500;
+    }
+}
+
+DWORD WINAPI watchFovPage(void*) {
+    while (!g_fovWatchStop.load()) {
+        AcquireSRWLockExclusive(&g_pageLock);
+        if (g_fovPage) pollFovPage();
+        const bool open = g_fovPage != 0;
+        ReleaseSRWLockExclusive(&g_pageLock);
+        if (!open) break;
+        Sleep(30);
+    }
+    return 0;
+}
+
+int32_t VISE_CALL onFovRow(void*, vise_handle_t) {
+    AcquireSRWLockExclusive(&g_pageLock);
+    if (!g_fovPage && GetTickCount64() >= g_fovPageQuiet && showFovPage()) {
+        if (!g_fovWatch || WaitForSingleObject(g_fovWatch, 0) != WAIT_TIMEOUT) {
+            if (g_fovWatch) CloseHandle(g_fovWatch);
+            g_fovWatchStop.store(false);
+            g_fovWatch = CreateThread(nullptr, 0, &watchFovPage, nullptr, 0, nullptr);
+        }
+    }
+    ReleaseSRWLockExclusive(&g_pageLock);
+    return 1;  // handled: the copied Settings action never runs for this row
+}
+
+void fovRowStop();
+void fovRowTick() {
+    if (!g_fovRow || !g_fovOn) {
+        if (vise_handle_valid(g_fovEntry) || g_fovPage) fovRowStop();
+        return;
+    }
+    AcquireSRWLockExclusive(&g_pageLock);
+    if (g_fovPage) pollFovPage();  // also here, in case the watcher couldn't start
+    ReleaseSRWLockExclusive(&g_pageLock);
+    const vise_host_api_v1* h = vf::host();
+    const uint64_t now = GetTickCount64();
+    if (vise_handle_valid(g_fovEntry) || now < g_fovEntryRetry || !VF_HOST_HAS(h, register_pause_entry)) return;
+    g_fovEntryRetry = now + 5000;
+    if (!vf::hasCapability("pause_menu")) return;
+    vise_pause_entry_desc_v1 d{};
+    d.size = sizeof(d);
+    d.flags = VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL;
+    d.label = vise_str_view_t{kFovRowLabel, strlen(kFovRowLabel)};
+    d.on_select = &onFovRow;
+    d.icon_kind = VISE_PAUSE_ICON_DEFAULT;
+    vise_handle_t handle{};
+    const vise_status_t st = h->register_pause_entry(h->ctx, &d, &handle);
+    if (st == VISE_OK && vise_handle_valid(handle)) {
+        g_fovEntry = handle;
+        LOG("pause menu row \"%s\" added", kFovRowLabel);
+    } else {
+        DEBUG("the FOV pause row couldn't be added: %s; trying again in 5 s", vise_status_name(st));
+    }
+}
+
+void fovRowStop() {
+    g_fovWatchStop.store(true);
+    if (g_fovWatch) {
+        WaitForSingleObject(g_fovWatch, 2000);
+        CloseHandle(g_fovWatch);
+        g_fovWatch = nullptr;
+    }
+    const vise_host_api_v1* h = vf::host();
+    if (vise_handle_valid(g_fovEntry) && VF_HOST_HAS(h, unregister_pause_entry)) h->unregister_pause_entry(h->ctx, g_fovEntry);
+    g_fovEntry = vise_handle_t{};
+    AcquireSRWLockExclusive(&g_pageLock);
+    closeFovPage();
+    ReleaseSRWLockExclusive(&g_pageLock);
 }
 
 bool start() {
@@ -618,6 +818,7 @@ bool start() {
         pollHostFov();
         DEBUG("host settings: %s (first_person_fov %d)", g_host.path, g_host.last);
     }
+    g_firstDefault.store(g_host.last > 0 ? g_host.last : kFovDefault);
     const bool fp = startFirstPerson();
     const bool fov = startFov();
     if (!fp && !fov) return false;
@@ -636,6 +837,7 @@ bool gameFocused() {
 
 void tick(double dt) {
     g_clock += dt;
+    fovRowTick();
 
     // On foot or in a vehicle, for the FOV.
     const vf::Entity ped = vf::playerPed();
@@ -712,6 +914,7 @@ void tick(double dt) {
 }
 
 void stop() {
+    fovRowStop();
     stopFirstPerson(true);
     stopFov();
 }
@@ -722,8 +925,8 @@ void stop() {
 VF_FIX(FirstPerson) = {
     FP_ID,
     "First Person",
-    "Adds the game's own first-person view to the camera menu, with a field-of-view setting.",
-    "0.2.0",
+    "Adds the game's own first-person view to the camera menu, with a field-of-view page in the pause menu.",
+    "0.3.0",
     true,
     "; Horizontal field of view at 16:9 in first person: default (90) or 70-120 (70-150 with UnlockFovCap=1).\r\n"
     "FovOnFoot=default\r\n"
@@ -736,6 +939,8 @@ VF_FIX(FirstPerson) = {
     "UnlockFovCap=0\r\n"
     "; 1 = when the host's own first-person FOV slider is moved while playing, both first-person values follow.\r\n"
     "FollowHostFov=1\r\n"
+    "; 1 = a \"First Person FOV\" row in the pause menu opens a page to set the first-person FOV in game.\r\n"
+    "FovPauseRow=1\r\n"
     "; A keyboard key that also switches first person (empty = none).\r\n"
     "ToggleKey=\r\n",
     fp::start,
