@@ -433,7 +433,8 @@ void readSettings(bool first) {
     }
 }
 
-// The host's own first-person FOV slider (VODKA F10 -> Display -> Camera, settings.ini [picture] first_person_fov).
+// The host's own first-person FOV slider (VODKA F10 -> Display -> Camera; Tequila's menu, Classic and native alike:
+// settings.ini [picture] first_person_fov in LARP_DATA_DIR\7952987A, which both launchers set).
 // When the player moves it during play, both first-person values follow and are saved.
 struct HostFov {
     char path[MAX_PATH] = {};
@@ -457,9 +458,19 @@ void findHostSettings() {
         snprintf(g_host.path, sizeof(g_host.path), "%s%s", dir, tail);
         if (fileStamp(g_host.path, t)) return;
     }
+    // Without LARP_DATA_DIR: the launchers' own folders, Tequila's first when the program is Tequila's.
+    bool tequila = false;
+    if (GetModuleFileNameA(nullptr, dir, sizeof(dir))) {
+        const char* name = strrchr(dir, '\\');
+        tequila = name && !_strnicmp(name + 1, "tequila", 7);
+    }
     if (GetEnvironmentVariableA("APPDATA", dir, sizeof(dir)) && dir[0]) {
-        snprintf(g_host.path, sizeof(g_host.path), "%s\\app.skuza.vodka\\data%s", dir, tail);
-        if (fileStamp(g_host.path, t)) return;
+        const char* const order[2] = {tequila ? "app.tequila.launcher" : "app.skuza.vodka",
+                                      tequila ? "app.skuza.vodka" : "app.tequila.launcher"};
+        for (const char* app : order) {
+            snprintf(g_host.path, sizeof(g_host.path), "%s\\%s\\data%s", dir, app, tail);
+            if (fileStamp(g_host.path, t)) return;
+        }
     }
     if (GetModuleFileNameA(nullptr, dir, sizeof(dir))) {
         for (int up = 0; up < 8; ++up) {
@@ -508,8 +519,8 @@ void pollHostFov() {
 
 // ---- start / stop -------------------------------------------------------------------------------------------------------
 bool hostOwnsFirstPerson() { return !callsTo(kBeforePromptsCall, kBeforePrompts) || !callsTo(kAddPromptCall, kAddPrompt); }
-// A host that rewrote the call site but still jumps on to the game's function at the end (VODKA: its stub saves the
-// registers, runs its own FOV code, then `jmp [rip+0]` to +F51CB0). Our hook there runs after the host's change, so the
+// A host that rewrote the call site but still jumps on to the game's function at the end (VODKA, and Tequila Classic and
+// native: their stub saves the registers, runs their own FOV code, then `jmp [rip+0]` to +F51CB0). Our hook there runs after the host's change, so the
 // FOV stays ours to set.
 bool hostChainsToPublish() {
     uint8_t b[5] = {};
@@ -561,7 +572,7 @@ void stopFov() {
 bool startFirstPerson() {
     if (hostOwnsFirstPerson()) {
         g_hostFp = true;
-        LOG("the host already has its own first-person view (VODKA's \"First-person view\" option): the camera code this "
+        LOG("the host already has its own first-person view (VODKA's or Tequila's \"First-person view\" option): the camera code this "
             "fix uses is changed. First person is left to the host");
         return false;
     }

@@ -47,6 +47,8 @@ void settingsButton(const char* fixId, const char* label, void (*onPress)());
 // The game image base when it is Xbox Series build 1.0.2.1 (PE timestamp 0x6AF783D4), else 0. Every RVA in a fix is for
 // that build.
 uint64_t gameBase();
+// Its SizeOfImage as mapped (larger than 1.0.2.1's 0x0B06D000 under Tequila's native version), or 0 like gameBase().
+uint32_t gameImageSize();
 inline void* rva(uint64_t offset) { return reinterpret_cast<void*>(gameBase() + offset); }
 bool readMem(const void* at, void* out, size_t n);         // false if the memory can't be read
 bool writeMem(void* at, const void* from, size_t n);        // unprotects the page while writing; false on failure

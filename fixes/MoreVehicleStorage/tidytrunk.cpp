@@ -1558,7 +1558,7 @@ void updatePrompt(double dt) {
 }
 
 // ==== the shortcut: hold RB and tap D-pad down twice =================================================================
-// Pads come from VODKA's own SDL3 (what the game reads), XInput when SDL3 has none.
+// Pads come from the host's own SDL3 (VODKA, Tequila: what the game reads), XInput when SDL3 has none.
 struct XPad {
     DWORD packet;
     WORD buttons;
@@ -1592,14 +1592,30 @@ F sdl(const char* name) {
     return m ? reinterpret_cast<F>(reinterpret_cast<void*>(GetProcAddress(m, name))) : nullptr;
 }
 
-void loadPads() {
-    if (g_pads.loaded) return;
-    g_pads.loaded = true;
+// Tequila's native version loads SDL3.dll itself, on its own thread, and that can be after our first look: until SDL3 is
+// found it is looked for again every 5 s.
+void findSdl() {
     g_pads.list = sdl<SdlGamepadsFn>("SDL_GetGamepads");
     g_pads.byId = sdl<SdlFromIdFn>("SDL_GetGamepadFromID");
     g_pads.button = sdl<SdlButtonFn>("SDL_GetGamepadButton");
     g_pads.release = sdl<SdlFreeFn>("SDL_free");
     if (!g_pads.byId || !g_pads.button || !g_pads.release) g_pads.list = nullptr;
+}
+
+void loadPads() {
+    static ULONGLONG nextSdlLook = 0;
+    if (g_pads.loaded) {
+        if (g_pads.list) return;
+        const ULONGLONG now = GetTickCount64();
+        if (now < nextSdlLook) return;
+        nextSdlLook = now + 5000;
+        findSdl();
+        if (g_pads.list) tlog("pads: SDL3 found");
+        return;
+    }
+    g_pads.loaded = true;
+    nextSdlLook = GetTickCount64() + 5000;
+    findSdl();
     HMODULE x = LoadLibraryA("xinput1_4.dll");
     if (!x) x = LoadLibraryA("xinput1_3.dll");
     if (x) g_pads.xinput = reinterpret_cast<XInputGetStateFn>(reinterpret_cast<void*>(GetProcAddress(x, "XInputGetState")));

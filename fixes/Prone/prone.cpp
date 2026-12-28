@@ -64,7 +64,6 @@ constexpr uint32_t MS_PRONE_IDLE = 0x67F65CA9u, MS_PRONE_WALK = 0x86C9EB50u, MS_
 constexpr uint32_t WS_AIM = 0xB01E2F36u, WS_RELOAD_PRONE = 0xAE2016C6u, WS_RELOAD = 0x5DA46B68u;
 
 // ---- game code and data (1.0.2.1 RVAs) -------------------------------------------------------------------------------
-constexpr uint64_t kImageSize = 0x0B06D000ull;
 // entity handle -> ped; ped+0x9C id -> locomotion component; and the locomotion request for the stance in the slots
 constexpr uint64_t RVA_PED_FROM_HANDLE = 0x0526E340, RVA_MOTION_FROM_ID = 0x04D9F7C0, RVA_PICK_LOCOMOTION = 0x05C193F0;
 const uint8_t B_PED_FROM_HANDLE_AT_0F[] = {0x48, 0x89, 0xC6, 0x48, 0x8B, 0x00, 0xBA, 0x59, 0x16, 0x82, 0x94};
@@ -350,7 +349,9 @@ uint8_t* pageNearGame() {
     GetSystemInfo(&si);
     const uint64_t step = si.dwAllocationGranularity;
     const uint64_t base = vf::gameBase();
-    for (uint64_t p = (base + kImageSize + step - 1) & ~(step - 1); p < base + 0x70000000ull; p += step) {
+    // Past the image's end as mapped (Tequila's native version maps it larger than 1.0.2.1's own size).
+    const uint64_t end = base + vf::gameImageSize();
+    for (uint64_t p = (end + step - 1) & ~(step - 1); p < base + 0x70000000ull; p += step) {
         void* got = VirtualAlloc(reinterpret_cast<void*>(p), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
         if (got) return g_page = static_cast<uint8_t*>(got);
     }

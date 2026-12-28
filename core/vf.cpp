@@ -85,7 +85,12 @@ void vlog(const char* tag, const char* fmt, va_list ap, bool mirror) {
 // ---- the game image ------------------------------------------------------------------------------------------------
 constexpr uint32_t kStamp = 0x6AF783D4u;      // PE timestamp of Xbox Series 1.0.2.1 (1794606036)
 constexpr uint32_t kImageSize = 0x0B06D000u;  // its SizeOfImage
+// Tequila's native version maps the same program a little larger (0x0B073000 in 0.7.1: room it adds at the end) and keeps
+// the timestamp. Any size from the normal one up to 16 MB more is taken; the bytes are still checked at every hook.
+constexpr uint32_t kImageSizeMax = kImageSize + 0x01000000u;
+bool sizeOk(uint32_t size) { return size >= kImageSize && size <= kImageSizeMax; }
 uint64_t g_base = 0;
+uint32_t g_size = 0;
 int g_image = 0;  // 0 not checked, 1 ok, -1 not this build
 
 uint64_t findGame() {
@@ -109,7 +114,7 @@ uint64_t findGame() {
                 if (lfanew > 0 && lfanew < 0x400 - 0x108) {
                     auto nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(hdr + lfanew);
                     if (nt->Signature == IMAGE_NT_SIGNATURE && nt->FileHeader.TimeDateStamp == kStamp &&
-                        nt->OptionalHeader.SizeOfImage == kImageSize)
+                        sizeOk(nt->OptionalHeader.SizeOfImage))
                         return reinterpret_cast<uint64_t>(base);
                 }
             }
@@ -265,15 +270,21 @@ uint64_t gameBase() {
             !copyBytes(reinterpret_cast<const void*>(g_base + pe + 8), &stamp, 4) ||
             !copyBytes(reinterpret_cast<const void*>(g_base + pe + 0x18 + 0x38), &size, 4)) {
             log(nullptr, "the game image wasn't found");
-        } else if (stamp != kStamp || size != kImageSize) {
+        } else if (stamp != kStamp || !sizeOk(size)) {
             log(nullptr, "the game has timestamp %08X size %08X: not build 1.0.2.1, the one these fixes are for", stamp,
                 size);
         } else {
             g_image = 1;
+            g_size = size;
+            if (size != kImageSize)
+                log(nullptr, "the game is build 1.0.2.1 mapped at size %08X (Tequila's native version maps it larger)",
+                    size);
         }
     }
     return g_image > 0 ? g_base : 0;
 }
+
+uint32_t gameImageSize() { return gameBase() ? g_size : 0; }
 
 bool readMem(const void* at, void* out, size_t n) { return at && copyBytes(at, out, n); }
 

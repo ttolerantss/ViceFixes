@@ -22,7 +22,7 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 | **NoFlightLimits** | Removes the aircraft height ceiling and the edge-of-map limit. | yes |
 | **Prone** | Hold crouch to go prone (the game's crouch-hold prompt becomes "Prone"). Crawl, aim and shoot lying down; get up with crouch or jump. | yes |
 | **NoForcedWalk** | Lets you run and sprint indoors and in shops, and lifts script speed limits outside missions. | yes |
-| **FirstPerson** | Adds the game's own first-person camera to the camera menu, keeps it on, and sets its field of view from a "First Person FOV" row in the game's Settings (works alongside VODKA's own FOV setting). | yes |
+| **FirstPerson** | Adds the game's own first-person camera to the camera menu, keeps it on, and sets its field of view from a "First Person FOV" row in the game's Settings (works alongside VODKA's and Tequila's own FOV setting). | yes |
 | **NpcClothing** | Sells a selection of NPC-only clothing (40 pieces by default, `MaxPieces`) in the game's own clothing stores, next to similar store items. VISE holds 256 mod items in all and each piece costs game memory, so it adds few and stops if memory runs low. Needs VISE 0.9.9 or newer. | no |
 | **JacketRestore** | Puts your jacket back on when you take body armor off. Works for Jason and Lucia, and for the companion when they're with you. | yes |
 
@@ -32,7 +32,7 @@ The game's Settings screen holds 8 rows: the Vice Fixes section has 7 switches a
 
 ## What you need
 
-- GTA VI, Xbox Series build **1.0.2.1**, running on PC through VODKA (or another runner that loads VISE plugins).
+- GTA VI, Xbox Series build **1.0.2.1**, running on PC through VODKA or Tequila (Classic, or its native version, where the game image is mapped a little larger), or another runner that loads VISE plugins.
 - [VISE](https://github.com/letilav0/VISE). MoreVehicleStorage, NoForcedWalk and FirstPerson need VISE ABI 1.6 or newer for
   hooks. NoScreenFilter needs VISE 0.4.0 or newer.
 
