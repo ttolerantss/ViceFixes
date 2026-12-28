@@ -37,6 +37,12 @@ void iniWrite(const char* section, const char* key, const char* value);  // stor
 // A key name as a Windows virtual-key code: a letter or digit, F1..F24, Numpad0..9, or 0x.. hex. 0 if empty/unknown.
 int parseKey(const char* name);
 
+// A row in the game's Settings screen, right after the fix's own switch, that runs `onPress` when it is picked. The game
+// lends only on/off switches there, so the row is a switch and each flip counts as a press. Register it at load (a
+// static initializer), before the Settings section is built. onPress runs on a thread of ours: the Settings screen
+// pauses scripts, so no tick runs while it is open.
+void settingsButton(const char* fixId, const char* label, void (*onPress)());
+
 // ---- the game image ------------------------------------------------------------------------------------------------
 // The game image base when it is Xbox Series build 1.0.2.1 (PE timestamp 0x6AF783D4), else 0. Every RVA in a fix is for
 // that build.

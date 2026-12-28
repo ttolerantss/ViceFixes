@@ -123,3 +123,7 @@ Use `DebugLog=1` for the detail lines.
 Tests: pause menu shows "First Person FOV"; the page shows the current value; Wider/Narrower change the value on the
 page; unpause in first person and the view is wider or narrower; Default goes back to VODKA's value; the ini keeps it
 after a restart.
+
+Later on 12-27: the FOV row moved into the game's Settings, under Vice Fixes, right after First Person's switch (core
+`vf::settingsButton`). VISE lends only switches there, so it is a switch whose every flip opens the page; a thread of
+core's polls it, since the Settings screen pauses scripts. The pause menu row is off by default now (`FovPauseRow=0`).

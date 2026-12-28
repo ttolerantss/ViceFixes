@@ -22,11 +22,11 @@ If you install both, each fix runs only once: whichever plugin loads first runs 
 | **NoFlightLimits** | Removes the aircraft height ceiling and the edge-of-map limit. | yes |
 | **Prone** | Hold crouch to go prone (the game's crouch-hold prompt becomes "Prone"). Crawl, aim and shoot lying down; get up with crouch or jump. | yes |
 | **NoForcedWalk** | Lets you run and sprint indoors and in shops, and lifts script speed limits outside missions. | yes |
-| **FirstPerson** | Adds the game's own first-person camera to the camera menu, keeps it on, and sets its field of view from a "First Person FOV" row in the pause menu (works alongside VODKA's own FOV setting). | yes |
+| **FirstPerson** | Adds the game's own first-person camera to the camera menu, keeps it on, and sets its field of view from a "First Person FOV" row in the game's Settings (works alongside VODKA's own FOV setting). | yes |
 | **NpcClothing** | Sells a selection of NPC-only clothing (40 pieces by default, `MaxPieces`) in the game's own clothing stores, next to similar store items. VISE holds 256 mod items in all and each piece costs game memory, so it adds few and stops if memory runs low. Needs VISE 0.9.9 or newer. | no |
 | **JacketRestore** | Puts your jacket back on when you take body armor off. Works for Jason and Lucia, and for the companion when they're with you. | yes |
 
-The game's Settings screen holds 8 switches, so QuitGame, HideStore and JacketRestore are switched in `ViceFixes.ini` only.
+The game's Settings screen holds 8 rows: the Vice Fixes section has 7 switches and a "First Person FOV" row that opens a page to set the first-person field of view. NpcClothing, QuitGame, HideStore and JacketRestore are switched in `ViceFixes.ini` only.
 
 **NoFlightLimits warning:** far outside the map the game can crash with a GPU error. Save before you fly far out.
 

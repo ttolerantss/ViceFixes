@@ -138,7 +138,7 @@ std::atomic<int> g_fovThirdVehicle{0};  // 0 = same as g_fovThird
 std::atomic<bool> g_unlockCap{false};
 std::atomic<int> g_firstDefault{kFovDefault};  // first person "default": the host's slider value when it has one, else 90
 std::atomic<bool> g_hostChain{false};          // the host rewrote the call but jumps on to the game's function
-bool g_fovRow = true;
+bool g_fovRow = false;  // also a row in the pause menu (the Settings row is always there)
 int g_toggleKey = 0;
 bool g_followHost = true;
 
@@ -424,7 +424,7 @@ void readSettings(bool first) {
     g_fovThirdVehicle.store(thirdVeh);
     g_toggleKey = vf::parseKey(vf::iniString(FP_ID, "ToggleKey", "", buf, sizeof(buf)));
     g_followHost = vf::iniBool(FP_ID, "FollowHostFov", true);
-    g_fovRow = vf::iniBool(FP_ID, "FovPauseRow", true);
+    g_fovRow = vf::iniBool(FP_ID, "FovPauseRow", false);
     if (first || changed) {
         char tp[48] = "the game's own";
         if (third || thirdVeh) snprintf(tp, sizeof(tp), "%d, in vehicles %d", third, thirdVeh ? thirdVeh : third);
@@ -644,6 +644,11 @@ int currentFirstFov() {
 }
 
 void fovPageText(char* body, size_t n) {
+    if (!g_fovOn) {
+        snprintf(body, n, "The FOV can't be set right now: First Person is switched off, or the game's camera code isn't "
+                 "build 1.0.2.1's.");
+        return;
+    }
     const int foot = currentFirstFov(), veh = g_fovVehicle.load() ? g_fovVehicle.load() : g_firstDefault.load();
     if (foot == veh)
         snprintf(body, n, "First-person field of view: %d degrees (on foot and in vehicles). Default is %d, range %d to %d.",
@@ -707,7 +712,10 @@ void pollFovPage() {
     int32_t slot = 0;
     vise_status_t st = VISE_ERR_UNAVAILABLE;
     if (vf::gameUi(ui) && VF_UI_HAS(ui, page_poll)) st = ui.page_poll(ui.ctx, g_fovPage, &slot);
-    if (st == VISE_OK && (slot == 1 || slot == 3)) {
+    if (st == VISE_OK && slot >= 1 && !g_fovOn) {
+        closeFovPage();
+        g_fovPageQuiet = GetTickCount64() + 500;
+    } else if (st == VISE_OK && (slot == 1 || slot == 3)) {
         int v = currentFirstFov() + (slot == 1 ? kFovStep : -kFovStep);
         if (v < kFovMin) v = kFovMin;
         if (v > fovCap()) v = fovCap();
@@ -750,15 +758,23 @@ int32_t VISE_CALL onFovRow(void*, vise_handle_t) {
     return 1;  // handled: the copied Settings action never runs for this row
 }
 
+// The row in the game's Settings screen, right after First Person's own switch.
+void onFovButton() { onFovRow(nullptr, vise_handle_t{}); }
+struct FovButtonAtLoad {
+    FovButtonAtLoad() { vf::settingsButton(FP_ID, kFovRowLabel, &onFovButton); }
+} g_fovButtonAtLoad;
+
 void fovRowStop();
 void fovRowTick() {
-    if (!g_fovRow || !g_fovOn) {
-        if (vise_handle_valid(g_fovEntry) || g_fovPage) fovRowStop();
-        return;
-    }
     AcquireSRWLockExclusive(&g_pageLock);
     if (g_fovPage) pollFovPage();  // also here, in case the watcher couldn't start
     ReleaseSRWLockExclusive(&g_pageLock);
+    if (!g_fovRow || !g_fovOn) {
+        const vise_host_api_v1* h = vf::host();
+        if (vise_handle_valid(g_fovEntry) && VF_HOST_HAS(h, unregister_pause_entry)) h->unregister_pause_entry(h->ctx, g_fovEntry);
+        g_fovEntry = vise_handle_t{};
+        return;
+    }
     const vise_host_api_v1* h = vf::host();
     const uint64_t now = GetTickCount64();
     if (vise_handle_valid(g_fovEntry) || now < g_fovEntryRetry || !VF_HOST_HAS(h, register_pause_entry)) return;
@@ -925,7 +941,7 @@ void stop() {
 VF_FIX(FirstPerson) = {
     FP_ID,
     "First Person",
-    "Adds the game's own first-person view to the camera menu, with a field-of-view page in the pause menu.",
+    "Adds the game's own first-person view to the camera menu, with a field-of-view page in the game's Settings.",
     "0.3.0",
     true,
     "; Horizontal field of view at 16:9 in first person: default (90) or 70-120 (70-150 with UnlockFovCap=1).\r\n"
@@ -939,8 +955,8 @@ VF_FIX(FirstPerson) = {
     "UnlockFovCap=0\r\n"
     "; 1 = when the host's own first-person FOV slider is moved while playing, both first-person values follow.\r\n"
     "FollowHostFov=1\r\n"
-    "; 1 = a \"First Person FOV\" row in the pause menu opens a page to set the first-person FOV in game.\r\n"
-    "FovPauseRow=1\r\n"
+    "; The FOV is set in game from the \"First Person FOV\" row in Settings > Vice Fixes. 1 = also a row in the pause menu.\r\n"
+    "FovPauseRow=0\r\n"
     "; A keyboard key that also switches first person (empty = none).\r\n"
     "ToggleKey=\r\n",
     fp::start,

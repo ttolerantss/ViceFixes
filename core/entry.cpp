@@ -166,7 +166,47 @@ uint32_t g_section = 0;
 double g_settingsWait = 0, g_settingsPoll = 0, g_settingsRetry = 0;
 bool g_settingsDone = false, g_settingsLost = false;
 vise_status_t g_settingsLast = VISE_OK;
-constexpr const char* kSectionName = kFixCount == 1 ? nullptr : "ViceFixes";
+constexpr const char* kSectionName = kFixCount == 1 ? nullptr : "Vice Fixes";
+
+// Rows that open something (vf::settingsButton), polled by a thread of ours while the Settings screen pauses scripts.
+struct Button {
+    const char* fix = nullptr;
+    char label[64] = {};
+    void (*onPress)() = nullptr;
+    std::atomic<uint32_t> row{0};
+};
+Button g_buttons[4];
+std::atomic<int> g_buttonCount{0};
+std::atomic<bool> g_buttonWatch{false};
+
+DWORD WINAPI watchButtons(void*) {
+    while (g_buttonWatch.load()) {
+        Sleep(100);
+        vf::GameUi ui;
+        if (!vf::gameUi(ui) || !VF_UI_HAS(ui, settings_row_poll)) continue;
+        for (int i = 0; i < g_buttonCount.load(); ++i) {
+            const uint32_t row = g_buttons[i].row.load();
+            if (!row) continue;
+            int32_t value = 0, changed = 0;
+            if (ui.settings_row_poll(ui.ctx, row, &value, &changed) == VISE_OK && changed && g_buttons[i].onPress) {
+                vf::log(g_buttons[i].fix, "\"%s\" picked in the game's Settings", g_buttons[i].label);
+                g_buttons[i].onPress();
+            }
+        }
+    }
+    return 0;
+}
+
+void startButtonWatch() {
+    if (!g_buttonCount.load() || g_buttonWatch.exchange(true)) return;
+    // The thread runs this module's code: keep the module loaded for it.
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<LPCWSTR>(&watchButtons), &self);
+    HANDLE t = CreateThread(nullptr, 0, &watchButtons, nullptr, 0, nullptr);
+    if (t) CloseHandle(t);
+    else g_buttonWatch.store(false);
+}
 
 void attachSettings(double dt) {
     if (g_settingsDone) return;
@@ -205,12 +245,24 @@ void attachSettings(double dt) {
         if (rs == VISE_OK && row) {
             s.settingsRow = row;
             ++added;
+            for (int i = 0; i < g_buttonCount.load(); ++i) {
+                Button& b = g_buttons[i];
+                if (strcmp(b.fix, s.fix->id) != 0) continue;
+                uint32_t brow = 0;
+                if (VF_UI_HAS(ui, settings_row_add_ex) && ui.settings_row_add_ex(ui.ctx, section, b.label, 0, 0, &brow) == VISE_OK && brow) {
+                    b.row.store(brow);
+                    ++added;
+                } else {
+                    vf::debug(nullptr, "no Settings row for %s \"%s\"", b.fix, b.label);
+                }
+            }
         } else {
             ++skipped;
             vf::debug(nullptr, "no Settings switch for %s: %s", s.fix->id, vise_status_name(rs));
         }
     }
-    vf::log(nullptr, "game Settings screen: section \"%s\" with %d switch(es)%s", name, added,
+    startButtonWatch();
+    vf::log(nullptr, "game Settings screen: section \"%s\" with %d row(s)%s", name, added,
             skipped ? " (the rest: ini only)" : "");
 }
 
@@ -246,6 +298,8 @@ void detachSettings() {
     if (!g_settingsLost && vf::gameUi(ui) && VF_UI_HAS(ui, settings_section_remove)) ui.settings_section_remove(ui.ctx, g_section);
     g_section = 0;
     for (Slot& s : g_slots) s.settingsRow = 0;
+    for (Button& b : g_buttons) b.row.store(0);
+    g_buttonWatch.store(false);
 }
 
 // ---- running the fixes ------------------------------------------------------------------------------------------------
@@ -378,3 +432,14 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
     vf::setHost(nullptr);
     g_host = nullptr;
 }
+
+namespace vf {
+void settingsButton(const char* fixId, const char* label, void (*onPress)()) {
+    const int i = g_buttonCount.load();
+    if (i >= int(sizeof(g_buttons) / sizeof(g_buttons[0])) || !fixId || !label || !onPress) return;
+    g_buttons[i].fix = fixId;
+    snprintf(g_buttons[i].label, sizeof(g_buttons[i].label), "%s", label);
+    g_buttons[i].onPress = onPress;
+    g_buttonCount.store(i + 1);
+}
+}  // namespace vf
