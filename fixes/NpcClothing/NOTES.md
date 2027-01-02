@@ -124,3 +124,11 @@ session when `VISE::_GAME_MEMORY` reports less than `MemoryFloorMB` (400), and s
 
 Tests: switch it on with `MaxPieces=40`; the log should say how many went on sale and the game memory should stay well
 above the floor (VISE's log prints it after each batch). Then try a clothing store.
+
+## 0.3.1: the memory check on Tequila 2.0 (2027-01-02, test runs)
+
+On Tequila 2.0 Native the game's main heap (`VISE::_GAME_MEMORY`) has only about 365 MB free at the start, so 0.3.0's
+fixed 400 MB floor stopped the fix before the first piece ("0 NPC pieces on sale"). 0.3.1 notes the free memory at the
+start and stops once it has used `MemoryUseMB` (150) of it, or below 150 MB. `MemoryFloorMB` is no longer read.
+Test run 0102-101302: "game memory free at the start: 365 MB (adding stops below 215 MB)", then "40 NPC pieces on sale
+in the clothing stores (20 men's, 20 women's)" 1.7 s later, no crash. Not tried in a store yet.

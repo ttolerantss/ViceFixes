@@ -21,6 +21,7 @@
 //
 // stop() takes every piece off sale again (VISE::_STORE_ITEM_SHOW) and removes the hooks. The records VISE made stay
 // until the game closes; owned pieces stay owned.
+#include <algorithm>
 #include <windows.h>
 
 #include <atomic>
@@ -183,7 +184,7 @@ struct Config {
     int perTick = 2;
     int maxPins = 32;
     int maxPieces = 40;
-    int memoryFloor = 400;
+    int memoryUse = 150;  // MB of the free memory at the start this fix may use
 };
 Config g_cfg;
 
@@ -311,14 +312,26 @@ bool roomFor(const Piece& p) {
     return g_taken[p.body == 2 ? 2 : 1] < cap;
 }
 
-// False (and adding stops for the session) when the game's memory is below the floor.
+// False (and adding stops for the session) when adding has used `MemoryUseMB` of the game's free memory, or less than
+// 150 MB is left. The free memory at the start differs by host: Tequila 2.0 Native starts with about 370 MB of the main
+// heap free, VODKA with more, so a fixed floor (400 MB in 0.3.0) stopped the fix on Tequila before it began.
+constexpr int kMemoryFloorMb = 150;
+int g_memoryStart = -1;
 bool memoryOk() {
     vf::Native n;
     if (!n.call(kViseMemory)) return true;  // no such native: rely on the piece limit
     const int mb = n.retInt();
-    if (mb < 0 || mb >= g_cfg.memoryFloor) return true;
+    if (mb < 0) return true;
+    if (g_memoryStart < 0) {
+        g_memoryStart = mb;
+        LOG("game memory free at the start: %d MB (adding stops below %d MB)", mb,
+            std::max(kMemoryFloorMb, mb - g_cfg.memoryUse));
+    }
+    const int floor = std::max(kMemoryFloorMb, g_memoryStart - g_cfg.memoryUse);
+    if (mb >= floor) return true;
     g_halted = true;
-    LOG("game memory is down to %d MB (floor %d MB): no more NPC pieces this session", mb, g_cfg.memoryFloor);
+    LOG("game memory is down to %d MB of %d MB at the start (stop below %d MB): no more NPC pieces this session", mb,
+        g_memoryStart, floor);
     return false;
 }
 
@@ -1078,8 +1091,10 @@ bool start() {
     g_cfg.maxPieces = vf::iniInt(NC_ID, "MaxPieces", 40);
     if (g_cfg.maxPieces < 1) g_cfg.maxPieces = 1;
     if (g_cfg.maxPieces > kViseItemRoom - 56) g_cfg.maxPieces = kViseItemRoom - 56;  // leave room for other VISE mods
-    g_cfg.memoryFloor = vf::iniInt(NC_ID, "MemoryFloorMB", 400);
-    if (g_cfg.memoryFloor < 150) g_cfg.memoryFloor = 150;
+    // (MemoryFloorMB from 0.3.0 is no longer read: a fixed floor doesn't fit every host.)
+    g_cfg.memoryUse = vf::iniInt(NC_ID, "MemoryUseMB", 150);
+    if (g_cfg.memoryUse < 20) g_cfg.memoryUse = 20;
+    if (g_cfg.memoryUse > 400) g_cfg.memoryUse = 400;
     g_cfg.maxPins = vf::iniInt(NC_ID, "MaxKitPins", 32);
     if (g_cfg.maxPins < 4) g_cfg.maxPins = 4;
     if (g_cfg.maxPins > kPinCap) g_cfg.maxPins = kPinCap;
@@ -1170,7 +1185,7 @@ VF_FIX(NpcClothing) = {
     NC_ID,
     "NPC clothing in shops",
     "Clothing stores also sell a selection of clothes that only NPCs wear, on the racks of their kind. Needs VISE 0.9.9 or newer.",
-    "0.3.0",
+    "0.3.1",
     false,
     "; Prices of NPC pieces, in percent of the default price for their kind (tops $35, jeans $65, shoes $85 ...).\r\n"
     "PricePercent=100\r\n"
@@ -1184,8 +1199,8 @@ VF_FIX(NpcClothing) = {
     "; How many NPC pieces go on sale per session. VISE holds 256 mod items in all, shared with other VISE mods,\r\n"
     "; and each piece costs game memory: thousands at once crashed the game. Split between men's and women's (1-200).\r\n"
     "MaxPieces=40\r\n"
-    "; Adding stops for the session when the game's free memory drops below this many MB (150 or more).\r\n"
-    "MemoryFloorMB=400\r\n"
+    "; Adding stops for the session once it has used this many MB of the game's free memory (20-400), or below 150 MB.\r\n"
+    "MemoryUseMB=150\r\n"
     "; How many pieces are added per frame at the start of a session (1-8).\r\n"
     "PiecesPerFrame=2\r\n"
     "; How many NPC kits are kept loaded at once for the open rack and the pieces you wear (4-64).\r\n"

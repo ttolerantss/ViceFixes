@@ -46,20 +46,22 @@ The game's Settings screen holds 8 rows: the Vice Fixes section has 7 switches a
 
 ## Launchers
 
-The same `ViceFixes.asi` works in both launchers.
+The same `ViceFixes.asi` works in both launchers. "Seen" means seen in the game's pictures on a test run; "logged" means only its log says so.
 
-| | VODKA | Tequila Classic | Tequila native |
-|---|---|---|---|
-| **QuitGame, HideStore, NoForcedWalk, Prone, FirstPerson** | seen working | seen working | not tested |
-| **NoScreenFilter, NoFlightLimits** | seen working | runs and holds its values | not tested |
-| **MoreVehicleStorage, GasCan, JacketRestore** | seen working | loads, not tried out | not tested |
-| **NpcClothing** | being tested | not tested | not tested |
+| | VODKA | Tequila 2.0 (Native) |
+|---|---|---|
+| **FirstPerson** | worked on an earlier build | seen: the First Person prompt in the camera menu (hold D-pad down), first person on foot and in a car, back to third person; FOV from Tequila's slider applied |
+| **HideStore, QuitGame** | worked on an earlier build | seen: no Store row, a Quit Game row in the pause menu |
+| **NpcClothing** | being tested | logged: 40 pieces on sale; not tried in a store yet |
+| **JacketRestore** | worked on an earlier build | logged: reads the outfit, finds the companion; armor not taken off yet |
+| **NoForcedWalk, Prone, NoScreenFilter, NoFlightLimits, MoreVehicleStorage, GasCan** | worked on an earlier build | logged: start without errors; not tried in a test run |
 
-"Seen working" on VODKA was with an earlier build; the current release hasn't been run there yet.
+The current release hasn't been run in VODKA yet.
 
 ## Known limits
 
-- **FirstPerson:** the view sometimes sits at chest height (walking, aiming, on scooters). Being looked into.
+- **FirstPerson:** the view sometimes sits at chest height (walking, aiming, on scooters). Being looked into. The camera menu opens by holding D-pad down; first person is Y there.
+- **Tequila 2.0** adds its own Exit Game row under Quit Game in the pause menu.
 - **Back seats:** the bag goes straight onto the seat, with no placing motion.
 - **Settings screen:** it holds 8 rows, so NpcClothing, QuitGame, HideStore and JacketRestore are switched in `ViceFixes.ini` only.
 - **NoFlightLimits:** far outside the map the game can crash with a GPU error. Save before you fly far out.
