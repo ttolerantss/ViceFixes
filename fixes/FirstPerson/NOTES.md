@@ -60,8 +60,9 @@ every second while playing: `FovOnFoot`, `FovInVehicle` (`default` = 90, or 70�
 - **VISE 0.9.8** has none: `vise.h` has no camera API and its log shows no first-person lines.
 - **VODKA** (the host exe) has one: F10 → Display → Camera "First-person view", F7, and a FOV slider (its README). The
   source mod treats such a host by checking that the call sites still call the game's functions. This fix does the same
-  at start and every second: if `+0x42242BA`/`+0x422426F` no longer call `+0x20B9640`/`+0x417E80`, first person is left
-  to the host (hooks removed, the menu byte left as is); if `+0xC6CB20` no longer calls `+0xF51CB0`, the FOV is left to
+  at start and every second: if `+0x422426F` no longer calls `+0x417E80` (the host adds the camera prompt itself), first
+  person is left to the host (hooks removed, the menu byte left as is). Since 0.3.1 a changed `+0x42242BA` alone is not
+  a reason: see "Tequila 2.0" below; if `+0xC6CB20` no longer calls `+0xF51CB0`, the FOV is left to
   it. On this install VODKA's settings say `first_person = off`.
 - **Kerosene** (bundled with VISE) also has a first-person toggle (`first_person_key`). 0.1.0's log line "first person
   was switched on by something else" was probably one of these. 0.2.0 no longer stands down for it: like the source
@@ -127,3 +128,21 @@ after a restart.
 Later on 12-27: the FOV row moved into the game's Settings, under Vice Fixes, right after First Person's switch (core
 `vf::settingsButton`). VISE lends only switches there, so it is a switch whose every flip opens the page; a thread of
 core's polls it, since the Settings screen pauses scripts. The pause menu row is off by default now (`FovPauseRow=0`).
+
+## Tequila 2.0 (2027-01-02, read from its v2.0.0 source, `native/crates/tequila-pc/src/engine/first_person.rs`)
+
+Tequila 2.0.0 runs Native only and has its own first person (setting `first_person`, F7, a pad button).
+
+- At start it **always** redirects the call at `+0x42242BA` to its own function, also with its first person off. That
+  function calls the game's `+0x20B9640` first (so our hook on that function still runs), then its own step. FirstPerson
+  0.3.0 read the changed call as "the host has first person" and stood down, so with Tequila's option off the player had
+  no first person at all.
+- It rewrites the prompt call `+0x422426F`, the menu byte `+0x36CA407` and the blink call `+0x4238A7D` only with its
+  `first_person_prompt` setting on. That is the one case where the host offers first person in the camera menu itself.
+- Its step reads the prompt manager's fired list for the same prompt, 0x5596A781. A pick of the prompt this fix adds is
+  taken by Tequila as the title's prompt: it follows the change (and its `first_person` setting with it), and the game's
+  own toggle switches the view right after. Both agree on the result; nothing is fought over.
+- 0.3.1: stands down only when `+0x422426F` is changed, and logs "the host runs its own camera code where the game
+  updates the view ... this fix runs alongside it" when `+0x42242BA` is.
+- VISE 1.3.0 is not involved: its own first-person controller (vise-menu) uses `+0x4224457`, and only when its option
+  is used. Its `prompt.active` symbol at `+0x4224167` is only read.

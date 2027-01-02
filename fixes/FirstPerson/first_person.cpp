@@ -518,7 +518,13 @@ void pollHostFov() {
 }
 
 // ---- start / stop -------------------------------------------------------------------------------------------------------
-bool hostOwnsFirstPerson() { return !callsTo(kBeforePromptsCall, kBeforePrompts) || !callsTo(kAddPromptCall, kAddPrompt); }
+// The host offers first person in the camera menu itself: it rewrote the call that adds the camera prompt. (Tequila 2.0
+// does that only with its `first_person_prompt` setting on.)
+bool hostOwnsFirstPerson() { return !callsTo(kAddPromptCall, kAddPrompt); }
+// The host runs its own code at the call before the prompts are read. Tequila 2.0 always does (with its first person off
+// too): it calls the game's function first and then its own step, so our hook on that function still runs, and its step
+// reads the same camera prompt (0x5596A781) this fix adds. Not a reason to stand down.
+bool hostAtBeforePrompts() { return !callsTo(kBeforePromptsCall, kBeforePrompts); }
 // A host that rewrote the call site but still jumps on to the game's function at the end (VODKA, and Tequila Classic and
 // native: their stub saves the registers, runs their own FOV code, then `jmp [rip+0]` to +F51CB0). Our hook there runs after the host's change, so the
 // FOV stays ours to set.
@@ -572,10 +578,13 @@ void stopFov() {
 bool startFirstPerson() {
     if (hostOwnsFirstPerson()) {
         g_hostFp = true;
-        LOG("the host already has its own first-person view (VODKA's or Tequila's \"First-person view\" option): the camera code this "
-            "fix uses is changed. First person is left to the host");
+        LOG("the host already offers first person in the camera menu (its own first-person prompt option is on): first person is "
+            "left to the host");
         return false;
     }
+    if (hostAtBeforePrompts())
+        LOG("the host runs its own camera code where the game updates the view (Tequila 2.0 does, also with its first person "
+            "off); this fix runs alongside it");
     if (!vf::bytesAre(kMenuAllow, kMenuAllowOld, sizeof(kMenuAllowOld)) &&
         !vf::bytesAre(kMenuAllow, kMenuAllowNew, sizeof(kMenuAllowNew))) {
         LOG("the camera menu code at +%08llX isn't build 1.0.2.1's; first person stays off", (unsigned long long)kMenuAllow);
@@ -930,7 +939,7 @@ void tick(double dt) {
     pollHostFov();
     if (g_fpOn && hostOwnsFirstPerson()) {
         g_hostFp = true;
-        LOG("the host switched on its own first-person view; this fix leaves first person to it");
+        LOG("the host now offers first person in the camera menu itself; this fix leaves first person to it");
         stopFirstPerson(false);
     }
     if (g_fovOn && hostOwnsFov()) {
@@ -953,7 +962,7 @@ VF_FIX(FirstPerson) = {
     FP_ID,
     "First Person",
     "Adds the game's own first-person view to the camera menu, with a field-of-view page in the game's Settings.",
-    "0.3.0",
+    "0.3.1",
     true,
     "; Horizontal field of view at 16:9 in first person: default (90) or 70-120 (70-150 with UnlockFovCap=1).\r\n"
     "FovOnFoot=default\r\n"
